@@ -1121,7 +1121,7 @@ fn known_folder_path(guid_text: &str) -> Option<String> {
     let guid = parse_guid(guid_text)?;
     let mut raw: PWSTR = null_mut();
     // SAFETY: `guid` and `raw` are valid; a null token means the current user.
-    let result = unsafe { SHGetKnownFolderPath(&guid, KF_FLAG_DONT_VERIFY as u32, 0, &mut raw) };
+    let result = unsafe { SHGetKnownFolderPath(&guid, KF_FLAG_DONT_VERIFY as u32, std::ptr::null_mut(), &mut raw) };
     let path = if result >= 0 && !raw.is_null() {
         // SAFETY: on success `raw` is a NUL-terminated string.
         Some(unsafe { wide_ptr_to_string(raw) })
@@ -1205,7 +1205,7 @@ fn profile_folder(sid: &str) -> Option<String> {
 
 /// SID string of the account this process runs as.
 pub(crate) fn current_user_sid() -> Option<String> {
-    let mut token: HANDLE = 0;
+    let mut token: HANDLE = std::ptr::null_mut();
     // SAFETY: the pseudo handle of the current process is always valid; `token` is writable.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         return None;
@@ -1414,7 +1414,7 @@ impl RegKey {
     /// Opens a subkey for reading (query values, enumerate subkeys), in the 64-bit view.
     fn open(&self, path: &str) -> Result<RegKey, WIN32_ERROR> {
         let path = wide(path);
-        let mut handle: HKEY = 0;
+        let mut handle: HKEY = std::ptr::null_mut();
         // SAFETY: `path` is NUL-terminated and `handle` is writable.
         let status = unsafe {
             RegOpenKeyExW(

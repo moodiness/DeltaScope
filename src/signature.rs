@@ -65,7 +65,7 @@ fn path_w(path: &str) -> Vec<u16> {
 }
 
 unsafe fn signer_name(state: HANDLE) -> String {
-    if state == 0 {
+    if state.is_null() {
         return String::new();
     }
     let prov = WTHelperProvDataFromStateData(state);
@@ -105,10 +105,10 @@ unsafe fn verify(file: *mut WINTRUST_FILE_INFO, catalog: *mut WINTRUST_CATALOG_I
     wd.dwStateAction = WTD_STATEACTION_VERIFY;
     wd.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE;
     let mut guid = GENERIC_VERIFY_V2;
-    let rc = WinVerifyTrust(0, &mut guid, &mut wd as *mut _ as *mut c_void) as u32;
+    let rc = WinVerifyTrust(null_mut(), &mut guid, &mut wd as *mut _ as *mut c_void) as u32;
     let signer = signer_name(wd.hWVTStateData);
     wd.dwStateAction = WTD_STATEACTION_CLOSE;
-    WinVerifyTrust(0, &mut guid, &mut wd as *mut _ as *mut c_void);
+    WinVerifyTrust(null_mut(), &mut guid, &mut wd as *mut _ as *mut c_void);
     (rc, signer)
 }
 
@@ -128,7 +128,7 @@ unsafe fn verify_catalog(wpath: &[u16]) -> Option<(u32, String)> {
         null(),
         OPEN_EXISTING,
         0,
-        0,
+        null_mut(),
     );
     if h == INVALID_HANDLE_VALUE {
         return None;

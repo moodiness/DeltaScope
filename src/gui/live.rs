@@ -450,7 +450,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         ui.menu_button("Export ⏷", |ui| {
             if ui.button("HTML report (interactive)…").clicked() {
-                ui.close_menu();
+                ui.close();
                 let name = format!("DeltaScope live {}.html", win::format_filetime_compact(win::filetime_now()));
                 if let Some(f) = rfd::FileDialog::new().set_file_name(name).add_filter("HTML report", &["html"]).save_file() {
                     let f = f.to_string_lossy().to_string();
@@ -461,7 +461,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
             }
             if ui.button("CSV (the changes shown, with times)…").clicked() {
-                ui.close_menu();
+                ui.close();
                 let name = format!("DeltaScope live {}.csv", win::format_filetime_compact(win::filetime_now()));
                 if let Some(f) = rfd::FileDialog::new().set_file_name(name).add_filter("CSV", &["csv"]).save_file() {
                     let f = f.to_string_lossy().to_string();
@@ -469,7 +469,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
             }
             if ui.button("JSON (the changes shown)…").clicked() {
-                ui.close_menu();
+                ui.close();
                 let name = format!("DeltaScope live {}.json", win::format_filetime_compact(win::filetime_now()));
                 if let Some(f) = rfd::FileDialog::new().set_file_name(name).add_filter("JSON", &["json"]).save_file() {
                     let f = f.to_string_lossy().to_string();
@@ -491,7 +491,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
     let mut action = TableAction::None;
     let mut detail = DetailAction::None;
-    egui::TopBottomPanel::bottom("live-details").resizable(true).default_height(230.0).min_height(110.0).show_inside(ui, |ui| {
+    egui::Panel::bottom("live-details").resizable(true).default_size(230.0).min_size(110.0).show(ui, |ui| {
         match l.selected.and_then(|i| l.events.get(i)) {
             Some(e) => {
                 let extra = format!(
@@ -507,7 +507,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
         }
     });
-    egui::CentralPanel::default().show_inside(ui, |ui| {
+    egui::CentralPanel::default().show(ui, |ui| {
         let events = &l.events;
         let get = |i: usize| {
             let e = &events[i];

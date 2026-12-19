@@ -66,7 +66,7 @@ const MENU_EXIT: usize = 5;
 /// It runs (in this session).
 pub fn is_running() -> bool {
     let h = unsafe { OpenMutexW(SYNCHRONIZE, 0, win::wide(MUTEX).as_ptr()) };
-    if h != 0 {
+    if !h.is_null() {
         let _ = win::Handle(h);
         return true;
     }
@@ -82,7 +82,7 @@ pub fn start() -> Result<(), String> {
 /// Asks it to end.
 pub fn stop() {
     let h = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, win::wide(STOP_EVENT).as_ptr()) };
-    if h != 0 {
+    if !h.is_null() {
         unsafe { SetEvent(h) };
         let _ = win::Handle(h);
     }
@@ -95,7 +95,7 @@ fn run_command() -> Option<String> {
 }
 
 fn run_key(access: u32) -> Option<HKEY> {
-    let mut key: HKEY = 0;
+    let mut key: HKEY = std::ptr::null_mut();
     let rc = unsafe {
         RegCreateKeyExW(HKEY_CURRENT_USER, win::wide(RUN_KEY).as_ptr(), 0, std::ptr::null(), 0, access, std::ptr::null(), &mut key, std::ptr::null_mut())
     };
@@ -257,10 +257,10 @@ fn add_icon(hwnd: HWND, tip: &str) {
     d.uCallbackMessage = WM_TRAY;
     d.hIcon = unsafe {
         let own = LoadIconW(GetModuleHandleW(std::ptr::null()), 1 as _);
-        if own != 0 {
+        if !own.is_null() {
             own
         } else {
-            LoadIconW(0, IDI_APPLICATION)
+            LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
         }
     };
     copy_into(&mut d.szTip, tip);
@@ -540,12 +540,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 pub fn run() -> i32 {
     // One at a time
     let mutex = unsafe { CreateMutexW(std::ptr::null(), 1, win::wide(MUTEX).as_ptr()) };
-    if mutex == 0 || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+    if mutex.is_null() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         return 0;
     }
     let _mutex = win::Handle(mutex);
     let stop = unsafe { CreateEventW(std::ptr::null(), 1, 0, win::wide(STOP_EVENT).as_ptr()) };
-    if stop == 0 {
+    if stop.is_null() {
         return 1;
     }
     let _stop = win::Handle(stop);
@@ -574,8 +574,8 @@ pub fn run() -> i32 {
             ..std::mem::zeroed()
         };
         RegisterClassW(&wc);
-        let hwnd = CreateWindowExW(0, class.as_ptr(), win::wide("DeltaScope").as_ptr(), WS_OVERLAPPED, 0, 0, 0, 0, 0, 0, hinst, std::ptr::null());
-        if hwnd == 0 {
+        let hwnd = CreateWindowExW(0, class.as_ptr(), win::wide("DeltaScope").as_ptr(), WS_OVERLAPPED, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null());
+        if hwnd.is_null() {
             return 1;
         }
         TASKBAR_CREATED.with(|t| t.set(RegisterWindowMessageW(win::wide("TaskbarCreated").as_ptr())));
@@ -609,7 +609,7 @@ pub fn run() -> i32 {
             if rc == WAIT_OBJECT_0 {
                 DestroyWindow(hwnd);
             }
-            while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                 if msg.message == WM_QUIT {
                     break 'run;
                 }

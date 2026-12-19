@@ -19,9 +19,9 @@ use windows_sys::Win32::System::Registry::{RegCloseKey, RegQueryValueExW, KEY_RE
 use windows_sys::Win32::Devices::Properties::{
     DEVPKEY_Device_BusReportedDeviceDesc, DEVPKEY_Device_Class, DEVPKEY_Device_ContainerId, DEVPKEY_Device_DeviceDesc,
     DEVPKEY_Device_FirstInstallDate, DEVPKEY_Device_FriendlyName, DEVPKEY_Device_IsPresent, DEVPKEY_Device_LastArrivalDate,
-    DEVPKEY_Device_LastRemovalDate, DEVPKEY_Device_Manufacturer, DEVPKEY_Device_Service, DEVPROPKEY,
+    DEVPKEY_Device_LastRemovalDate, DEVPKEY_Device_Manufacturer, DEVPKEY_Device_Service,
 };
-use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows_sys::Win32::Foundation::{DEVPROPKEY, INVALID_HANDLE_VALUE};
 
 use crate::model::{SysItem, UNREADABLE};
 use crate::text;
@@ -78,7 +78,7 @@ impl Drop for DevInfo {
 
 unsafe fn read_parts() -> Option<Vec<Part>> {
     // Every class, present or not
-    let set = SetupDiGetClassDevsW(null(), null(), 0, DIGCF_ALLCLASSES);
+    let set = SetupDiGetClassDevsW(null(), null(), null_mut(), DIGCF_ALLCLASSES);
     if set == INVALID_HANDLE_VALUE as HDEVINFO {
         return None;
     }
@@ -136,7 +136,7 @@ unsafe fn property(set: HDEVINFO, data: &SP_DEVINFO_DATA, key: &DEVPROPKEY) -> O
 /// device.
 unsafe fn monitor_name(set: HDEVINFO, data: &SP_DEVINFO_DATA) -> Option<String> {
     let key = SetupDiOpenDevRegKey(set, data, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
-    if key == INVALID_HANDLE_VALUE as _ || key == 0 {
+    if key == INVALID_HANDLE_VALUE || key.is_null() {
         return None;
     }
     let mut buf = vec![0u8; 1024];

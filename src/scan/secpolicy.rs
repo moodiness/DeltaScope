@@ -351,8 +351,8 @@ type SamPointerFn = unsafe extern "system" fn(*mut c_void) -> i32;
 fn password_properties() -> Option<u32> {
     let sid = account_domain_sid()?;
     unsafe {
-        let lib = LoadLibraryExW(wide("samlib.dll").as_ptr(), 0, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if lib == 0 {
+        let lib = LoadLibraryExW(wide("samlib.dll").as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if lib.is_null() {
             return None;
         }
         let get = |name: &[u8]| GetProcAddress(lib, name.as_ptr());
@@ -462,7 +462,7 @@ struct EnabledPrivilege {
 impl EnabledPrivilege {
     fn new(name: &str) -> Option<EnabledPrivilege> {
         unsafe {
-            let mut token: HANDLE = 0;
+            let mut token: HANDLE = std::ptr::null_mut();
             if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) == 0 {
                 return None;
             }

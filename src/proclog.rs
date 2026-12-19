@@ -162,13 +162,13 @@ pub fn details(pid: u32) -> (Option<String>, Option<String>, u64, Option<bool>) 
     let (mut created, mut elevated) = (0, None);
     unsafe {
         let h: HANDLE = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h != 0 {
+        if !h.is_null() {
             let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
             let (mut c, mut e, mut k, mut u) = (z, z, z, z);
             if GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0 {
                 created = win::ft_to_u64(&c);
             }
-            let mut token: HANDLE = 0;
+            let mut token: HANDLE = std::ptr::null_mut();
             if OpenProcessToken(h, TOKEN_QUERY, &mut token) != 0 {
                 let mut te = TOKEN_ELEVATION { TokenIsElevated: 0 };
                 let mut n = 0u32;

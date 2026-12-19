@@ -26,8 +26,9 @@ use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{
-    BOOL, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOTIFY_ENUM_DIR, ERROR_NOT_SUPPORTED,
+    ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOTIFY_ENUM_DIR, ERROR_NOT_SUPPORTED,
     ERROR_OPERATION_ABORTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -182,7 +183,7 @@ fn read_changes_ex() -> Option<ReadChangesEx> {
     static F: OnceLock<Option<ReadChangesEx>> = OnceLock::new();
     *F.get_or_init(|| unsafe {
         let m = GetModuleHandleW(wide("kernel32.dll").as_ptr());
-        if m == 0 {
+        if m.is_null() {
             return None;
         }
         GetProcAddress(m, c"ReadDirectoryChangesExW".as_ptr().cast())
@@ -247,7 +248,7 @@ impl Root {
                 null(),
                 OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
-                0,
+                null_mut(),
             )
         };
         if h == INVALID_HANDLE_VALUE {

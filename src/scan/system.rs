@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::core::{Interface, BSTR, PCWSTR, VARIANT};
+use windows::core::{Interface, BSTR, PCWSTR};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
     EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
@@ -29,7 +29,7 @@ use windows::Win32::System::TaskScheduler::{
     IComHandlerAction, IExecAction, IRegisteredTask, ITaskFolder, ITaskService, TaskScheduler, TASK_ACTION_TYPE,
     TASK_ENUM_HIDDEN, TASK_TRIGGER_TYPE2,
 };
-use windows::Win32::System::Variant::{VariantGetElementCount, VariantGetStringElem};
+use windows::Win32::System::Variant::{VariantGetElementCount, VariantGetStringElem, VARIANT};
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemContext, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
     WBEM_FLAG_RETURN_IMMEDIATELY,
@@ -55,7 +55,7 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, SC_HANDLE,
+    PSECURITY_DESCRIPTOR,
 };
 use windows_sys::Win32::Storage::FileSystem::{GetLogicalDrives, QueryDosDeviceW};
 use windows_sys::Win32::System::Com::CoTaskMemFree;
@@ -67,7 +67,7 @@ use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, EnumServicesStatusExW, OpenSCManagerW, OpenServiceW, QueryServiceConfig2W,
     QueryServiceConfigW, QueryServiceObjectSecurity, QueryServiceStatus, ENUM_SERVICE_STATUS_PROCESSW,
-    QUERY_SERVICE_CONFIGW, SC_ENUM_PROCESS_INFO, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE,
+    QUERY_SERVICE_CONFIGW, SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE,
     SERVICE_CONFIG_DELAYED_AUTO_START_INFO, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS,
     SERVICE_CONFIG_LAUNCH_PROTECTED, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, SERVICE_CONFIG_SERVICE_SID_INFO,
     SERVICE_CONFIG_TRIGGER_INFO, SERVICE_DELAYED_AUTO_START_INFO, SERVICE_DESCRIPTIONW, SERVICE_DRIVER,
@@ -490,7 +490,7 @@ struct ScHandle(SC_HANDLE);
 
 impl Drop for ScHandle {
     fn drop(&mut self) {
-        if self.0 != 0 {
+        if !self.0.is_null() {
             unsafe { CloseServiceHandle(self.0) };
         }
     }
@@ -501,12 +501,12 @@ impl Drop for ScHandle {
 fn service_running(name: &str) -> Option<bool> {
     unsafe {
         let scm = ScHandle(OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT));
-        if scm.0 == 0 {
+        if scm.0.is_null() {
             return None;
         }
         let w = wide(name);
         let h = ScHandle(OpenServiceW(scm.0, w.as_ptr(), SERVICE_QUERY_STATUS));
-        if h.0 == 0 {
+        if h.0.is_null() {
             return if GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST { Some(false) } else { None };
         }
         let mut st: SERVICE_STATUS = zeroed();
@@ -563,7 +563,7 @@ fn list_services(types: u32, detailed: bool) -> Vec<ServiceInfo> {
     let mut out = Vec::new();
     unsafe {
         let scm = ScHandle(OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE));
-        if scm.0 == 0 {
+        if scm.0.is_null() {
             return out;
         }
         // u64 elements: the entries contain pointers
@@ -612,8 +612,9 @@ fn list_services(types: u32, detailed: bool) -> Vec<ServiceInfo> {
         }
         let listed: HashSet<String> = out.iter().map(|s| s.name.to_lowercase()).collect();
         out.extend(unlisted_services(scm.0, types, &listed));
-        let scm_handle = scm.0;
-        let configs = parallel_map(&out, || (), |s| service_config(scm_handle, &s.name, detailed));
+        // As an integer for the threads: the handle stays open until they are done
+        let scm_handle = scm.0 as usize;
+        let configs = parallel_map(&out, || (), |s| service_config(scm_handle as SC_HANDLE, &s.name, detailed));
         for (s, c) in out.iter_mut().zip(configs) {
             s.config = c;
         }
@@ -644,7 +645,7 @@ unsafe fn unlisted_services(scm: SC_HANDLE, types: u32, listed: &HashSet<String>
         }
         let w = wide(&name);
         let h = ScHandle(OpenServiceW(scm, w.as_ptr(), SERVICE_QUERY_STATUS));
-        if h.0 != 0 || GetLastError() != ERROR_ACCESS_DENIED {
+        if !h.0.is_null() || GetLastError() != ERROR_ACCESS_DENIED {
             continue;
         }
         out.push(ServiceInfo {
@@ -789,14 +790,14 @@ fn service_config(scm: SC_HANDLE, name: &str, detailed: bool) -> ServiceConfig {
     // whether standard users see the service: a few services refuse it to non-administrators
     let want_permissions = detailed || crate::win::unelevated_token().is_some();
     let (h, read_control) = unsafe {
-        let h = if want_permissions { OpenServiceW(scm, w.as_ptr(), SERVICE_QUERY_CONFIG | READ_CONTROL) } else { 0 };
-        if h != 0 {
+        let h = if want_permissions { OpenServiceW(scm, w.as_ptr(), SERVICE_QUERY_CONFIG | READ_CONTROL) } else { std::ptr::null_mut() };
+        if !h.is_null() {
             (ScHandle(h), true)
         } else {
             (ScHandle(OpenServiceW(scm, w.as_ptr(), SERVICE_QUERY_CONFIG)), false)
         }
     };
-    if h.0 != 0 {
+    if !h.0.is_null() {
         if let Some(buf) = query_buf(|p, n, needed| unsafe { QueryServiceConfigW(h.0, p.cast(), n, needed) }) {
             let c: &QUERY_SERVICE_CONFIGW = first(&buf);
             unsafe {
@@ -820,7 +821,7 @@ fn service_config(scm: SC_HANDLE, name: &str, detailed: bool) -> ServiceConfig {
         cfg.permissions = service_permissions(h.0);
     }
     if detailed {
-        cfg.details = if h.0 != 0 {
+        cfg.details = if !h.0.is_null() {
             service_details(h.0, cfg.permissions.clone())
         } else {
             SERVICE_DETAILS.iter().map(|p| (*p, UNREADABLE.to_string())).collect()
@@ -1499,7 +1500,7 @@ fn startup(col: &mut Collector) {
 fn known_folder(id: &windows_sys::core::GUID) -> Option<String> {
     unsafe {
         let mut p: *mut u16 = null_mut();
-        let hr = SHGetKnownFolderPath(id, 0, 0, &mut p);
+        let hr = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p);
         let s = if hr >= 0 && !p.is_null() { Some(from_wide_ptr(p)) } else { None };
         if !p.is_null() {
             CoTaskMemFree(p as *const c_void);
@@ -1793,7 +1794,7 @@ fn tasks(col: &mut Collector) {
     let mut found: Vec<(String, MtaObject<IRegisteredTask>)> = Vec::new();
     unsafe {
         let Ok(svc) = CoCreateInstance::<_, ITaskService>(&TaskScheduler, None, CLSCTX_INPROC_SERVER) else { return };
-        let none = VARIANT::new();
+        let none = VARIANT::default();
         if svc.Connect(&none, &none, &none, &none).is_err() {
             return;
         }
@@ -1804,13 +1805,14 @@ fn tasks(col: &mut Collector) {
     // Reading a definition takes about a millisecond (the service parses the task XML): spread
     // them over a few threads, unless the caller is a single-threaded apartment (objects bound to it).
     let progress = col.progress;
-    let token = crate::win::unelevated_token();
+    // As an integer for the threads (the token stays open for the life of the process)
+    let token = crate::win::unelevated_token().map(|t| t as usize);
     let read = |(path, t): &(String, MtaObject<IRegisteredTask>)| {
         let mut it = SysItem::new("tasks", path.as_str());
         if !progress.cancelled() {
             // Some task definitions cannot be read without administrator rights: keep what was read
             let _ = unsafe { task_details(&t.0, &mut it) };
-            if token.is_some_and(|token| unsafe { task_hidden_from(&t.0, token) }) {
+            if token.is_some_and(|token| unsafe { task_hidden_from(&t.0, token as HANDLE) }) {
                 it.set(VISIBLE_UNELEVATED, "no");
             }
         }
@@ -1837,7 +1839,7 @@ unsafe fn walk_tasks(
         for i in 1..=list.Count().unwrap_or(0) {
             let Ok(t) = list.get_Item(&VARIANT::from(i)) else { continue };
             let Ok(path) = t.Path() else { continue };
-            out.push((path.to_string(), MtaObject(t)));
+            out.push((path.display().to_string(), MtaObject(t)));
         }
     }
     if let Ok(subs) = folder.GetFolders(0) {
@@ -1855,7 +1857,8 @@ unsafe fn task_hidden_from(t: &IRegisteredTask, token: HANDLE) -> bool {
     const FILE_READ_DATA: u32 = 0x1;
     // Owner, group and permissions (OWNER_, GROUP_ and DACL_SECURITY_INFORMATION)
     let Ok(sddl) = t.GetSecurityDescriptor(7) else { return false };
-    crate::win::token_has_access(token, &sddl.to_string(), FILE_READ_DATA, &crate::win::FILE_GENERIC_MAPPING) == Some(false)
+    let sddl = sddl.display().to_string();
+    crate::win::token_has_access(token, &sddl, FILE_READ_DATA, &crate::win::FILE_GENERIC_MAPPING) == Some(false)
 }
 
 unsafe fn task_details(t: &IRegisteredTask, it: &mut SysItem) -> windows::core::Result<()> {
@@ -1876,13 +1879,13 @@ unsafe fn task_details(t: &IRegisteredTask, it: &mut SysItem) -> windows::core::
                 let (mut path, mut args) = (BSTR::new(), BSTR::new());
                 let _ = e.Path(&mut path);
                 let _ = e.Arguments(&mut args);
-                format!("{} {}", path, args).trim().to_string()
+                format!("{} {}", path.display(), args.display()).trim().to_string()
             }
             5 => {
                 let c: IComHandlerAction = a.cast()?;
                 let mut id = BSTR::new();
                 let _ = c.ClassId(&mut id);
-                format!("COM handler {}", id)
+                format!("COM handler {}", id.display())
             }
             k => format!("action type {}", k),
         });
@@ -1911,12 +1914,12 @@ unsafe fn task_details(t: &IRegisteredTask, it: &mut SysItem) -> windows::core::
         // Tasks that run for a group ("Users") have no user: the group is shown instead
         let _ = principal.GroupId(&mut user);
     }
-    it.set("Account", user.to_string());
+    it.set("Account", user.display().to_string());
 
     let reg = def.RegistrationInfo()?;
     let mut author = BSTR::new();
     let _ = reg.Author(&mut author);
-    it.set("Author", author.to_string());
+    it.set("Author", author.display().to_string());
     Ok(())
 }
 
@@ -2175,7 +2178,7 @@ fn processes(col: &mut Collector) {
 fn module_paths(pid: u32) -> Vec<String> {
     let mut out = Vec::new();
     unsafe {
-        let mut snap = Handle(0);
+        let mut snap = Handle(std::ptr::null_mut());
         for _ in 0..3 {
             snap = Handle(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid));
             // ERROR_BAD_LENGTH: the module list changed during the snapshot
@@ -2247,13 +2250,14 @@ fn modules(col: &mut Collector) {
     // As administrator through User Account Control: whether the same user without administrator
     // rights could list the DLLs of each process. A comparison with a snapshot taken without them
     // then leaves out the DLLs that it could not see (VISIBLE_UNELEVATED).
-    let unelevated = crate::win::unelevated_token();
+    // As an integer for the threads (the token stays open for the life of the process)
+    let unelevated = crate::win::unelevated_token().map(|t| t as usize);
     let lists = parallel_map(&procs, || (), |p| {
         if Instant::now() > deadline || progress.cancelled() {
             (Vec::new(), false)
         } else {
             let paths = module_paths(p.pid);
-            let seen = !paths.is_empty() && unelevated.is_some_and(|t| modules_readable_by(p.pid, t));
+            let seen = !paths.is_empty() && unelevated.is_some_and(|t| modules_readable_by(p.pid, t as HANDLE));
             (paths, seen)
         }
     });
@@ -2617,13 +2621,13 @@ pub(crate) unsafe fn wmi_query(svc: &IWbemServices, query: &str) -> Vec<IWbemCla
 
 unsafe fn wmi_get(o: &IWbemClassObject, name: &str) -> Option<VARIANT> {
     let w = wide(name);
-    let mut v = VARIANT::new();
+    let mut v = VARIANT::default();
     o.Get(PCWSTR(w.as_ptr()), 0, &mut v, None, None).ok()?;
     Some(v)
 }
 
 fn variant_type(v: &VARIANT) -> u16 {
-    unsafe { v.as_raw().Anonymous.Anonymous.vt }
+    v.vt().0
 }
 
 /// A WMI property as text, or None when it does not exist or is null.
@@ -2635,7 +2639,7 @@ pub(crate) unsafe fn wmi_str(o: &IWbemClassObject, name: &str) -> Option<String>
     if variant_type(&v) & VT_ARRAY != 0 {
         return Some(variant_strings(&v).join(" | "));
     }
-    BSTR::try_from(&v).ok().map(|b| b.to_string())
+    BSTR::try_from(&v).ok().map(|b| b.display().to_string())
 }
 
 /// The strings of an array VARIANT.
@@ -3060,7 +3064,7 @@ mod tests {
         let mut found = Vec::new();
         unsafe {
             let svc = CoCreateInstance::<_, ITaskService>(&TaskScheduler, None, CLSCTX_INPROC_SERVER).unwrap();
-            let none = VARIANT::new();
+            let none = VARIANT::default();
             svc.Connect(&none, &none, &none, &none).unwrap();
             walk_tasks(&svc.GetFolder(&BSTR::from("\\")).unwrap(), 0, &ScanProgress::new(), &mut found);
         }
@@ -3069,7 +3073,7 @@ mod tests {
         for (path, t) in &found {
             if let Ok(sddl) = unsafe { t.0.GetSecurityDescriptor(7) } {
                 checked += 1;
-                assert!(!unsafe { task_hidden_from(&t.0, token.0) }, "{}: {}", path, sddl);
+                assert!(!unsafe { task_hidden_from(&t.0, token.0) }, "{}: {}", path, sddl.display());
             }
         }
         println!("{} tasks, {} permissions checked", found.len(), checked);

@@ -27,7 +27,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
 use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
@@ -907,7 +907,7 @@ fn is_deltascope(pid: u32) -> bool {
 fn process_image(pid: u32) -> Option<String> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h == 0 {
+        if h.is_null() {
             return None;
         }
         let mut buf = vec![0u16; 32768];
@@ -923,7 +923,7 @@ pub(crate) fn running_processes() -> Vec<Process> {
     let mut out = Vec::new();
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap == -1 || snap == 0 {
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
             return out;
         }
         let mut e: PROCESSENTRY32W = zeroed();
@@ -961,7 +961,7 @@ fn current_control_set() -> String {
 
 fn current_user_sid() -> Option<String> {
     unsafe {
-        let mut token: HANDLE = 0;
+        let mut token: HANDLE = std::ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
             return None;
         }

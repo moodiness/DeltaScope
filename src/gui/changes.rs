@@ -556,7 +556,7 @@ fn program_menu(ui: &mut egui::Ui, c: &Change) -> Option<ProgramPick> {
         }
     }
     if pick.is_some() {
-        ui.close_menu();
+        ui.close();
     }
     pick
 }
@@ -697,7 +697,12 @@ pub fn details(ui: &mut egui::Ui, c: &Change, header_extra: Option<String>, kind
     let body: String = body.lines().skip(2).collect::<Vec<_>>().join("\n");
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         let mut s = body.as_str();
-        ui.add(egui::TextEdit::multiline(&mut s).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).frame(false));
+        ui.add(
+            egui::TextEdit::multiline(&mut s)
+                .font(egui::TextStyle::Monospace)
+                .desired_width(f32::INFINITY)
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 2))),
+        );
     });
     action
 }

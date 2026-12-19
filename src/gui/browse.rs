@@ -745,11 +745,11 @@ fn place(ui: &mut egui::Ui, c: &Contents, p: &mut Place, here: bool) -> PlaceOut
     });
 
     // Details of the selection
-    egui::TopBottomPanel::bottom(if p.part == Part::Files { "snapshot-file-details" } else { "snapshot-key-details" })
+    egui::Panel::bottom(if p.part == Part::Files { "snapshot-file-details" } else { "snapshot-key-details" })
         .resizable(true)
-        .default_height(190.0)
-        .min_height(90.0)
-        .show_inside(ui, |ui| match p.selected {
+        .default_size(190.0)
+        .min_size(90.0)
+        .show(ui, |ui| match p.selected {
             Some(_) if p.marked.len() > 1 => many(ui, c, p, here),
             Some(e) => details(ui, c, p, e, here),
             None => {
@@ -761,7 +761,7 @@ fn place(ui: &mut egui::Ui, c: &Contents, p: &mut Place, here: bool) -> PlaceOut
             }
         });
 
-    egui::CentralPanel::default().show_inside(ui, |ui| table(ui, c, p, typing, here));
+    egui::CentralPanel::default().show(ui, |ui| table(ui, c, p, typing, here));
     confirm_delete(ui.ctx(), p);
     (msg, elsewhere)
 }
@@ -1015,13 +1015,13 @@ fn table(ui: &mut egui::Ui, c: &Contents, p: &mut Place, typing: bool, here: boo
                 let n = if p.is_chosen(e) { p.chosen().len() } else { 1 };
                 if ui.button(if n > 1 { format!("Copy the {} paths", text::num(n as u64)) } else { "Copy path".into() }).clicked() {
                     menu = Some(false);
-                    ui.close_menu();
+                    ui.close();
                 }
                 if here {
                     let what = if n > 1 { format!("Delete these {} from this PC…", text::num(n as u64)) } else { "Delete from this PC…".into() };
                     if ui.add_enabled(p.deleting.is_none(), egui::Button::new(what)).clicked() {
                         menu = Some(true);
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
             });

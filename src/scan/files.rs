@@ -699,6 +699,10 @@ fn list_dir(
 /// An open folder, closed when the last subfolder opened from it is done with it.
 struct DirHandle(HANDLE);
 
+// SAFETY: a kernel handle belongs to the process and can be used and closed from any thread.
+unsafe impl Send for DirHandle {}
+unsafe impl Sync for DirHandle {}
+
 /// A subfolder to open: its parent's handle and its name in UTF-16.
 type RelName = (Arc<DirHandle>, Vec<u16>);
 
@@ -731,7 +735,7 @@ fn query_directory_ex() -> Option<QueryDirectoryEx> {
     static F: OnceLock<Option<QueryDirectoryEx>> = OnceLock::new();
     *F.get_or_init(|| unsafe {
         let ntdll = GetModuleHandleW(win::wide("ntdll.dll").as_ptr());
-        if ntdll == 0 {
+        if ntdll.is_null() {
             return None;
         }
         GetProcAddress(ntdll, c"NtQueryDirectoryFileEx".as_ptr().cast())
@@ -794,7 +798,7 @@ fn open_dir(path: &str, rel: Option<RelName>) -> Result<DirHandle, Status> {
                     std::ptr::null(),
                     OPEN_EXISTING,
                     FILE_FLAG_BACKUP_SEMANTICS,
-                    0,
+                    std::ptr::null_mut(),
                 )
             };
             if h == INVALID_HANDLE_VALUE {
@@ -819,7 +823,7 @@ fn open_dir(path: &str, rel: Option<RelName>) -> Result<DirHandle, Status> {
                 SecurityQualityOfService: std::ptr::null(),
             };
             let mut iosb: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
-            let mut h: HANDLE = 0;
+            let mut h: HANDLE = std::ptr::null_mut();
             let st = unsafe {
                 NtOpenFile(
                     &mut h,
@@ -864,7 +868,7 @@ fn list_dir_nt(
                 match ex {
                     Some(q) => q(
                         h.0,
-                        0,
+                        std::ptr::null_mut(),
                         std::ptr::null(),
                         std::ptr::null(),
                         &mut iosb,
@@ -876,7 +880,7 @@ fn list_dir_nt(
                     ),
                     None => NtQueryDirectoryFile(
                         h.0,
-                        0,
+                        std::ptr::null_mut(),
                         std::ptr::null(),
                         std::ptr::null(),
                         &mut iosb,
@@ -953,7 +957,7 @@ fn stable_ids(root: &str) -> bool {
             std::ptr::null(),
             OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS,
-            0,
+            std::ptr::null_mut(),
         );
         if h == INVALID_HANDLE_VALUE {
             return false;

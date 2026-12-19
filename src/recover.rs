@@ -124,7 +124,8 @@ fn create_error(code: u32) -> &'static str {
 /// Makes a shadow copy of a drive ("C:"), as administrator. Windows keeps it until it is deleted
 /// (with its snapshot) or until it needs the space for newer ones.
 pub fn create_shadow(volume: &str) -> Result<ShadowCopy, String> {
-    use windows::core::{w, BSTR, VARIANT};
+    use windows::core::{w, BSTR};
+    use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::System::Wmi::{IWbemClassObject, IWbemContext, WBEM_FLAG_RETURN_WBEM_COMPLETE, WBEM_GENERIC_FLAG_TYPE};
     if !win::is_admin() {
         return Err("only administrators can make shadow copies".into());

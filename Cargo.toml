@@ -20,19 +20,21 @@ test = false
 
 [dependencies]
 regex = "1"
-lz4_flex = "0.11"
-sha2 = "0.10"
+lz4_flex = "0.14"
+sha2 = "0.11"
 rayon = "1"
 crossbeam-channel = "0.5"
-windows-targets = "0.52"
-eframe = "0.29"
-egui_extras = "0.29"
-rfd = "0.15"
+windows-targets = "0.53"
+# The OpenGL renderer (glow) and the features eframe had by default in 0.29: since then its
+# default renderer is wgpu
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links"] }
+egui_extras = "0.38"
+rfd = "0.18"
 # Already built by eframe; used to save window screenshots (self-test)
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [dependencies.windows-sys]
-version = "0.52"
+version = "0.101"
 features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
@@ -41,6 +43,7 @@ features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Properties",
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
@@ -76,13 +79,14 @@ features = [
 ]
 
 [dependencies.windows]
-version = "0.58"
+version = "0.101"
 features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_WindowsFirewall",
     "Win32_Networking_BackgroundIntelligentTransferService",
     "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_Ole",
     "Win32_System_Rpc",
     "Win32_System_TaskScheduler",

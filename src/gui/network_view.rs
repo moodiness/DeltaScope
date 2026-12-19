@@ -170,14 +170,14 @@ pub fn show(ui: &mut egui::Ui, p: &mut NetPane, running: bool) {
     ui.separator();
 
     let traced = w.source() == Source::Trace;
-    egui::TopBottomPanel::bottom("net-details").resizable(true).default_height(270.0).min_height(110.0).show_inside(ui, |ui| match &p.detail {
+    egui::Panel::bottom("net-details").resizable(true).default_size(270.0).min_size(110.0).show(ui, |ui| match &p.detail {
         Some(d) => details(ui, d, traced, &mut p.actions),
         None => {
             ui.add_space(20.0);
             ui.label(RichText::new("Select a program to see the hosts it talked to and the names it looked up.").weak());
         }
     });
-    egui::CentralPanel::default().show_inside(ui, |ui| programs(ui, p, traced));
+    egui::CentralPanel::default().show(ui, |ui| programs(ui, p, traced));
     p.actions.confirm(ui.ctx());
 }
 

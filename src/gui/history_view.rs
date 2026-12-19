@@ -39,7 +39,7 @@ fn color(ui: &egui::Ui, s: &Step) -> Color32 {
 pub fn show(ctx: &egui::Context, v: &mut HistoryView) -> bool {
     let mut open = true;
     egui::Window::new(RichText::new("History across snapshots").strong())
-        .id(egui::Id::new("history-window"))
+        .id(egui::Id::unique("history-window"))
         .open(&mut open)
         .default_size([900.0, 580.0])
         .resizable(true)

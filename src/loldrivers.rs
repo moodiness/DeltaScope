@@ -1159,7 +1159,7 @@ mod tests {
         let w = crate::win::wide(path);
         let alg = crate::win::wide("SHA256");
         unsafe {
-            let f = crate::win::Handle(CreateFileW(w.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, 0, 0));
+            let f = crate::win::Handle(CreateFileW(w.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut()));
             if !f.is_valid() {
                 return None;
             }

@@ -16,7 +16,7 @@ fn documents_dir() -> PathBuf {
     use windows_sys::Win32::UI::Shell::{FOLDERID_Documents, SHGetKnownFolderPath};
     unsafe {
         let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
-        if SHGetKnownFolderPath(&FOLDERID_Documents, 0, 0, &mut p) == 0 && !p.is_null() {
+        if SHGetKnownFolderPath(&FOLDERID_Documents, 0, std::ptr::null_mut(), &mut p) == 0 && !p.is_null() {
             let s = crate::win::from_wide_ptr(p);
             CoTaskMemFree(p as *const std::ffi::c_void);
             return PathBuf::from(s);

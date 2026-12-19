@@ -22,9 +22,9 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows_sys::Win32::Foundation::{LocalFree, PSID};
+use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
-use windows_sys::Win32::Security::{LookupAccountSidW, SID_NAME_USE};
+use windows_sys::Win32::Security::{LookupAccountSidW, PSID, SID_NAME_USE};
 
 use crate::model::{fnv64, SysItem};
 use crate::win::{

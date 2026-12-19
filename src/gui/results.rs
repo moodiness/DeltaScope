@@ -217,7 +217,7 @@ pub fn view(v: &mut ResultsView, ui: &mut egui::Ui, header: bool) -> Option<Resu
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
             ui.menu_button("Export ⏷", |ui| {
                 if ui.button("HTML report (interactive)…").clicked() {
-                    ui.close_menu();
+                    ui.close();
                     if let Some(f) = save_dialog("Save the HTML report", &default_file_name(v, "html"), ("HTML report", &["html"])) {
                         // The page has its own switches, but none for programs
                         let r = if v.filters.programs().is_empty() { report::write_html(&v.res, &f) } else { report::write_html(&v.page_result(), &f) };
@@ -228,13 +228,13 @@ pub fn view(v: &mut ResultsView, ui: &mut egui::Ui, header: bool) -> Option<Resu
                     }
                 }
                 if ui.button("CSV (the changes shown)…").clicked() {
-                    ui.close_menu();
+                    ui.close();
                     if let Some(f) = save_dialog("Save as CSV", &default_file_name(v, "csv"), ("CSV", &["csv"])) {
                         msg = Some(report::write_csv(&v.shown_result(), &f).map(|_| f).map_err(|e| e.to_string()));
                     }
                 }
                 if ui.button("JSON (the changes shown)…").clicked() {
-                    ui.close_menu();
+                    ui.close();
                     if let Some(f) = save_dialog("Save as JSON", &default_file_name(v, "json"), ("JSON", &["json"])) {
                         msg = Some(report::write_json(&v.shown_result(), &f).map(|_| f).map_err(|e| e.to_string()));
                     }
@@ -246,7 +246,7 @@ pub fn view(v: &mut ResultsView, ui: &mut egui::Ui, header: bool) -> Option<Resu
                         .on_hover_text("A PowerShell script that reverts the changes shown. It only simulates unless run with -Apply.")
                         .clicked()
                     {
-                        ui.close_menu();
+                        ui.close();
                         if let Some(f) = save_dialog("Save the undo script", "Undo changes.ps1", ("PowerShell script", &["ps1"])) {
                             let shown = v.shown();
                             msg = Some(
@@ -305,7 +305,7 @@ pub fn view(v: &mut ResultsView, ui: &mut egui::Ui, header: bool) -> Option<Resu
     let mut action = TableAction::None;
     let mut detail = DetailAction::None;
     let present = if v.res.audit { Some("Present") } else { None };
-    egui::TopBottomPanel::bottom(format!("{}-details", v.id)).resizable(true).default_height(250.0).min_height(120.0).show_inside(ui, |ui| {
+    egui::Panel::bottom(format!("{}-details", v.id)).resizable(true).default_size(250.0).min_size(120.0).show(ui, |ui| {
         match v.selected.and_then(|i| v.res.changes.get(i)) {
             Some(c) => detail = changes::details(ui, c, None, present, v.here),
             None => {
@@ -314,7 +314,7 @@ pub fn view(v: &mut ResultsView, ui: &mut egui::Ui, header: bool) -> Option<Resu
             }
         }
     });
-    egui::CentralPanel::default().show_inside(ui, |ui| {
+    egui::CentralPanel::default().show(ui, |ui| {
         let list = &v.res.changes;
         let get = |i: usize| Row { change: &list[i], time: None, action: present, count: 1 };
         action = changes::table(ui, &format!("{}-table", v.id), &v.filtered, &get, &mut v.selected, false, false, v.programs);

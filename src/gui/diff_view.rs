@@ -40,7 +40,7 @@ fn background(ui: &egui::Ui, k: Kind) -> Color32 {
 pub fn show(ctx: &egui::Context, v: &mut DiffView) -> bool {
     let mut open = true;
     egui::Window::new(RichText::new("What changed in the file").strong())
-        .id(egui::Id::new("diff-window"))
+        .id(egui::Id::unique("diff-window"))
         .open(&mut open)
         .default_size([980.0, 620.0])
         .resizable(true)
@@ -103,7 +103,7 @@ fn body(ui: &mut egui::Ui, v: &mut DiffView) {
                     let shown = text::cut(&x.text.replace('\t', "    "), 2000);
                     let t = format!("{} {} {} {}", num(x.old_no), num(x.new_no), mark, shown);
                     let w = ui.available_width();
-                    egui::Frame::none().fill(background(ui, x.kind)).show(ui, |ui| {
+                    egui::Frame::NONE.fill(background(ui, x.kind)).show(ui, |ui| {
                         ui.set_min_size(egui::vec2(w, row_h));
                         ui.add(egui::Label::new(RichText::new(t).monospace()).extend());
                     });

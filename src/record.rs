@@ -321,13 +321,13 @@ struct Launched {
 
 impl Launched {
     fn alive(&self) -> bool {
-        self.handle != 0 && unsafe { WaitForSingleObject(self.handle, 0) } != WAIT_OBJECT_0
+        !self.handle.is_null() && unsafe { WaitForSingleObject(self.handle, 0) } != WAIT_OBJECT_0
     }
 }
 
 impl Drop for Launched {
     fn drop(&mut self) {
-        if self.handle != 0 {
+        if !self.handle.is_null() {
             unsafe {
                 CloseHandle(self.handle);
             }
@@ -355,7 +355,7 @@ fn launch(program: &str, args: &str) -> Result<Launched, String> {
             return Err(format!("{} could not be started: {}", program, win::error_message(win::last_error())));
         }
         let handle = info.hProcess;
-        let pid = if handle != 0 { GetProcessId(handle) } else { 0 };
+        let pid = if !handle.is_null() { GetProcessId(handle) } else { 0 };
         if pid == 0 {
             return Err(format!(
                 "{} was opened by another program that DeltaScope cannot follow: record with a program file (.exe or .msi)",

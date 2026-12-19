@@ -61,11 +61,11 @@ pub fn users_can_create(path: &str) -> bool {
 /// Whether an allow entry of the folder's access list gives a group every user belongs to the
 /// `need` right, or a right that leads to it.
 fn users_may(dir: &str, need: u32) -> bool {
-    use windows_sys::Win32::Foundation::{LocalFree, PSID};
+    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
         CreateWellKnownSid, EqualSid, GetAce, WinAuthenticatedUserSid, WinBuiltinUsersSid, WinInteractiveSid,
-        WinWorldSid, ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        WinWorldSid, ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     };
     // GENERIC_ALL, GENERIC_WRITE, WRITE_DAC, WRITE_OWNER
     const ANY_WRITE: u32 = 0x1000_0000 | 0x4000_0000 | 0x0004_0000 | 0x0008_0000;
@@ -191,9 +191,13 @@ pub fn error_message(code: u32) -> String {
 /// Owned kernel handle, closed on drop.
 pub struct Handle(pub HANDLE);
 
+// SAFETY: a kernel handle belongs to the process and can be used and closed from any thread.
+unsafe impl Send for Handle {}
+unsafe impl Sync for Handle {}
+
 impl Handle {
     pub fn is_valid(&self) -> bool {
-        self.0 != 0 && self.0 != INVALID_HANDLE_VALUE
+        !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE
     }
 }
 
@@ -241,7 +245,7 @@ pub fn prefer_speed() {
 pub fn is_admin() -> bool {
     static ADMIN: OnceLock<bool> = OnceLock::new();
     *ADMIN.get_or_init(|| unsafe {
-        let mut token: HANDLE = 0;
+        let mut token: HANDLE = std::ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
             return false;
         }
@@ -276,9 +280,10 @@ pub const PROCESS_GENERIC_MAPPING: GENERIC_MAPPING =
 /// without administrator rights (an identification token, enough to check access with). None
 /// otherwise: not elevated, or an account that User Account Control does not split.
 pub fn unelevated_token() -> Option<HANDLE> {
-    static TOKEN: OnceLock<Option<HANDLE>> = OnceLock::new();
-    *TOKEN.get_or_init(|| unsafe {
-        let mut process: HANDLE = 0;
+    // Kept as an integer: a raw handle cannot sit in a static
+    static TOKEN: OnceLock<Option<usize>> = OnceLock::new();
+    TOKEN.get_or_init(|| unsafe {
+        let mut process: HANDLE = std::ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut process) == 0 {
             return None;
         }
@@ -291,14 +296,15 @@ pub fn unelevated_token() -> Option<HANDLE> {
         {
             return None;
         }
-        let mut linked = TOKEN_LINKED_TOKEN { LinkedToken: 0 };
+        let mut linked = TOKEN_LINKED_TOKEN { LinkedToken: std::ptr::null_mut() };
         let size = std::mem::size_of::<TOKEN_LINKED_TOKEN>() as u32;
         if GetTokenInformation(process.0, TokenLinkedToken, &mut linked as *mut _ as *mut c_void, size, &mut len) == 0 {
             return None;
         }
         // Kept open for the life of the process
-        (linked.LinkedToken != 0).then_some(linked.LinkedToken)
+        (!linked.LinkedToken.is_null()).then_some(linked.LinkedToken as usize)
     })
+    .map(|t| t as HANDLE)
 }
 
 /// Whether `token` (an impersonation or identification token) is granted `access` by the
@@ -362,10 +368,10 @@ pub fn token_has_access(token: HANDLE, sddl: &str, access: u32, mapping: &GENERI
 pub fn identification_token() -> Handle {
     use windows_sys::Win32::Security::{DuplicateToken, SecurityIdentification, TOKEN_DUPLICATE};
     unsafe {
-        let mut process: HANDLE = 0;
+        let mut process: HANDLE = std::ptr::null_mut();
         assert!(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut process) != 0);
         let process = Handle(process);
-        let mut token: HANDLE = 0;
+        let mut token: HANDLE = std::ptr::null_mut();
         assert!(DuplicateToken(process.0, SecurityIdentification, &mut token) != 0);
         Handle(token)
     }
@@ -571,6 +577,10 @@ pub fn utf16_multi(data: &[u8]) -> Vec<String> {
 /// Open registry key, closed on drop. Opened read-only, 64-bit view unless asked otherwise.
 pub struct RegKey(pub HKEY);
 
+// SAFETY: an open registry key belongs to the process and can be used and closed from any thread.
+unsafe impl Send for RegKey {}
+unsafe impl Sync for RegKey {}
+
 impl Drop for RegKey {
     fn drop(&mut self) {
         unsafe {
@@ -607,7 +617,7 @@ impl RegKey {
     pub fn open_with(root: HKEY, sub: &str, sam: u32) -> Option<RegKey> {
         unsafe {
             let w = wide(sub);
-            let mut h: HKEY = 0;
+            let mut h: HKEY = std::ptr::null_mut();
             if RegOpenKeyExW(root, w.as_ptr(), 0, sam, &mut h) == ERROR_SUCCESS {
                 Some(RegKey(h))
             } else {
@@ -626,7 +636,7 @@ impl RegKey {
         const ERROR_FILE_NOT_FOUND: u32 = 2;
         unsafe {
             let w = wide(sub);
-            let mut h: HKEY = 0;
+            let mut h: HKEY = std::ptr::null_mut();
             match RegOpenKeyExW(self.0, w.as_ptr(), 0, KEY_READ, &mut h) {
                 ERROR_SUCCESS => Ok(Some(RegKey(h))),
                 ERROR_FILE_NOT_FOUND => Ok(None),

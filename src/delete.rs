@@ -247,7 +247,7 @@ impl Drop for Key {
 fn open_key(path: &str, access: u32) -> Result<Key, u32> {
     let (root, sub) = win::split_reg_path(path).ok_or(ERROR_FILE_NOT_FOUND)?;
     let w = win::wide(sub);
-    let mut h: HKEY = 0;
+    let mut h: HKEY = std::ptr::null_mut();
     // SAFETY: plain call with a NUL-terminated name; the handle is closed by Key.
     let rc = unsafe { RegOpenKeyExW(root, w.as_ptr(), 0, access | KEY_WOW64_64KEY, &mut h) };
     if rc == ERROR_SUCCESS {
@@ -400,7 +400,7 @@ fn shell_delete(paths: &[&str], to_bin: bool) {
         flags |= FOF_ALLOWUNDO | FOF_WANTNUKEWARNING;
     }
     let mut op = SHFILEOPSTRUCTW {
-        hwnd: 0,
+        hwnd: std::ptr::null_mut(),
         wFunc: FO_DELETE,
         pFrom: from.as_ptr(),
         pTo: std::ptr::null(),
@@ -591,7 +591,7 @@ mod tests {
         let make = |sub: &str, values: &[(&str, u32, Vec<u8>)]| {
             use windows_sys::Win32::System::Registry::{RegCreateKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_WRITE};
             let path = win::wide(&format!(r"Software\DeltaScope-delete-test-{}{}", pid, sub));
-            let mut h: HKEY = 0;
+            let mut h: HKEY = std::ptr::null_mut();
             unsafe {
                 assert_eq!(
                     RegCreateKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, std::ptr::null(), 0, KEY_WRITE, std::ptr::null(), &mut h, std::ptr::null_mut()),

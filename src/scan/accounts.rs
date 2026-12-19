@@ -5,9 +5,9 @@
 use std::ffi::c_void;
 use std::ptr::null;
 
-use windows_sys::Win32::Foundation::{LocalFree, PSID};
+use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows_sys::Win32::Security::{LookupAccountNameW, SID_NAME_USE};
+use windows_sys::Win32::Security::{LookupAccountNameW, PSID, SID_NAME_USE};
 
 use crate::model::SysItem;
 use crate::win::{self, from_wide_ptr, wide};

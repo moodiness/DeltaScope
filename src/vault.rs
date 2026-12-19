@@ -498,6 +498,7 @@ impl Worker {
 /// Opens a file for reading while other programs keep it open for writing or deleting.
 fn open_shared(path: &str) -> std::io::Result<fs::File> {
     use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     let w = win::long_path(path);
     let h = unsafe {
         CreateFileW(
@@ -507,10 +508,10 @@ fn open_shared(path: &str) -> std::io::Result<fs::File> {
             std::ptr::null(),
             OPEN_EXISTING,
             FILE_FLAG_SEQUENTIAL_SCAN,
-            0,
+            std::ptr::null_mut(),
         )
     };
-    if h == -1 || h == 0 {
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
         return Err(std::io::Error::last_os_error());
     }
     Ok(unsafe { fs::File::from_raw_handle(h as _) })

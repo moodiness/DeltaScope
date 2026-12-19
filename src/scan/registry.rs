@@ -121,7 +121,7 @@ impl Drop for Key {
 
 fn open(parent: HKEY, sub: &str) -> Option<Key> {
     let w = wide(sub);
-    let mut h: HKEY = 0;
+    let mut h: HKEY = std::ptr::null_mut();
     let rc = unsafe { RegOpenKeyExW(parent, w.as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut h) };
     if rc == ERROR_SUCCESS {
         Some(Key(h))
@@ -291,6 +291,8 @@ fn walk_parallel(p: &ScanProgress, h: HKEY, path: &str, depth: u32) -> Vec<Vec<u
     note(p, &rec);
     enc.key(&rec);
     let mut out = vec![enc.take()];
+    // As an integer for the threads: the key stays open until they are done
+    let parent = h as usize;
     let children: Vec<Vec<Vec<u8>>> = names
         .par_iter()
         .map(|name| {
@@ -298,7 +300,7 @@ fn walk_parallel(p: &ScanProgress, h: HKEY, path: &str, depth: u32) -> Vec<Vec<u
             if skip(&child, depth + 1) {
                 return Vec::new();
             }
-            match open(h, name) {
+            match open(parent as HKEY, name) {
                 Some(k) => walk_parallel(p, k.0, &child, depth + 1),
                 None => {
                     let mut e = Enc::new();
@@ -349,7 +351,8 @@ pub fn scan(roots: &[String], p: &ScanProgress, sink: &mut dyn FnMut(&[u8])) -> 
                 sink(&e.take());
             }
             Some(k) => {
-                let blobs = pool().install(|| walk_parallel(p, k.0, &root, 0));
+                let h = k.0 as usize;
+                let blobs = pool().install(|| walk_parallel(p, h as HKEY, &root, 0));
                 for blob in blobs {
                     sink(&blob);
                 }

@@ -153,7 +153,7 @@ fn init_console() {
     }
     unsafe {
         let h = GetStdHandle(STD_OUTPUT_HANDLE);
-        let usable = h != 0 && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN;
+        let usable = !h.is_null() && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN;
         if !usable && AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
             let out = CreateFileW(
                 crate::win::wide("CONOUT$").as_ptr(),
@@ -162,7 +162,7 @@ fn init_console() {
                 std::ptr::null(),
                 OPEN_EXISTING,
                 0,
-                0,
+                std::ptr::null_mut(),
             );
             if out != INVALID_HANDLE_VALUE {
                 SetStdHandle(STD_OUTPUT_HANDLE, out);

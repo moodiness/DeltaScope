@@ -28,8 +28,9 @@ use std::ptr::{null, null_mut};
 use windows::core::PCWSTR;
 use windows::Win32::System::Com::IBindCtx;
 use windows::Win32::UI::Shell::PropertiesSystem::{
-    IPropertyStore, PSGetPropertyKeyFromName, SHGetPropertyStoreFromParsingName, GPS_DEFAULT, PROPERTYKEY,
+    IPropertyStore, PSGetPropertyKeyFromName, SHGetPropertyStoreFromParsingName, GPS_DEFAULT,
 };
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetAdaptersAddresses, GetIfEntry2, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
@@ -387,7 +388,7 @@ fn bus_type(letter: char) -> Option<u32> {
     let dev = win::wide(&format!(r"\\.\{}:", letter));
     unsafe {
         // No access right is needed to ask a device for its properties
-        let h = Handle(CreateFileW(dev.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, null(), OPEN_EXISTING, 0, 0));
+        let h = Handle(CreateFileW(dev.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, null(), OPEN_EXISTING, 0, null_mut()));
         if !h.is_valid() {
             return None;
         }

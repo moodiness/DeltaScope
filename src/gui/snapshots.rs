@@ -111,10 +111,10 @@ fn recycle(files: &[String]) -> Result<(), String> {
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
-    egui::SidePanel::left("new-snapshot").resizable(false).exact_width(400.0).show_inside(ui, |ui| {
+    egui::Panel::left("new-snapshot").resizable(false).exact_size(400.0).show(ui, |ui| {
         egui::ScrollArea::vertical().show(ui, |ui| new_snapshot(app, ui));
     });
-    egui::CentralPanel::default().show_inside(ui, |ui| saved(app, ui));
+    egui::CentralPanel::default().show(ui, |ui| saved(app, ui));
 }
 
 fn new_snapshot(app: &mut App, ui: &mut egui::Ui) {

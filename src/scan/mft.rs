@@ -502,7 +502,7 @@ impl PathSource {
                 std::ptr::null(),
                 OPEN_EXISTING,
                 FILE_FLAG_NO_BUFFERING,
-                0,
+                std::ptr::null_mut(),
             )
         };
         if h == INVALID_HANDLE_VALUE {
@@ -2088,7 +2088,7 @@ mod tests {
         // A volume handle without read access still answers some queries
         let path = win::wide(r"\\.\C:");
         let h = unsafe {
-            CreateFileW(path.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, 0, 0)
+            CreateFileW(path.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
         };
         assert!(h != INVALID_HANDLE_VALUE, "{}", win::error_message(win::last_error()));
         let h = Handle(h);

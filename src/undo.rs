@@ -1073,7 +1073,7 @@ fn known_folder(id: &GUID) -> Option<String> {
     let mut p: PWSTR = std::ptr::null_mut();
     // SAFETY: the shell allocates the string; it is copied, then freed (also on failure, as documented).
     let s = unsafe {
-        let hr = SHGetKnownFolderPath(id, 0, 0, &mut p);
+        let hr = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p);
         let s = if hr >= 0 { Some(win::from_wide_ptr(p)) } else { None };
         CoTaskMemFree(p as *const c_void);
         s

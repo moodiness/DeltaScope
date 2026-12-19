@@ -58,7 +58,7 @@ fn window_title() -> String {
 fn message_box(text: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
     unsafe {
-        MessageBoxW(0, win::wide(text).as_ptr(), win::wide("DeltaScope").as_ptr(), MB_OK | MB_ICONERROR);
+        MessageBoxW(std::ptr::null_mut(), win::wide(text).as_ptr(), win::wide("DeltaScope").as_ptr(), MB_OK | MB_ICONERROR);
     }
 }
 
@@ -109,7 +109,7 @@ fn setup_fonts(ctx: &egui::Context) {
     let dir = format!("{}\\Fonts", win::windows_dir());
     let mut add = |name: &str, file: &str, family: egui::FontFamily, first: bool| {
         if let Ok(data) = std::fs::read(format!("{}\\{}", dir, file)) {
-            fonts.font_data.insert(name.to_string(), egui::FontData::from_owned(data));
+            fonts.font_data.insert(name.to_string(), Arc::new(egui::FontData::from_owned(data)));
             let list = fonts.families.entry(family).or_default();
             if first {
                 list.insert(0, name.to_string());
@@ -123,7 +123,7 @@ fn setup_fonts(ctx: &egui::Context) {
     add("symbols", "seguisym.ttf", egui::FontFamily::Proportional, false);
     add("symbols-mono", "seguisym.ttf", egui::FontFamily::Monospace, false);
     ctx.set_fonts(fonts);
-    ctx.style_mut(|s| {
+    ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8.0, 5.0);
         s.spacing.button_padding = egui::vec2(10.0, 4.0);
         s.spacing.interact_size.y = 24.0;
@@ -183,11 +183,11 @@ pub fn button_fill(ui: &egui::Ui) -> Color32 {
 }
 
 pub fn card(ui: &egui::Ui) -> egui::Frame {
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(ui.visuals().faint_bg_color)
         .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-        .rounding(8.0)
-        .inner_margin(egui::Margin::same(12.0))
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::same(12))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -199,7 +199,7 @@ fn shell_open(verb: &str, file: &str, args: &str) -> Result<(), String> {
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     let r = unsafe {
         ShellExecuteW(
-            0,
+            std::ptr::null_mut(),
             win::wide(verb).as_ptr(),
             win::wide(file).as_ptr(),
             if args.is_empty() { std::ptr::null() } else { win::wide(args).as_ptr() },
@@ -207,6 +207,8 @@ fn shell_open(verb: &str, file: &str, args: &str) -> Result<(), String> {
             SW_SHOWNORMAL,
         )
     };
+    // Not a real handle: a number above 32 for success, else an error code
+    let r = r as isize;
     if r > 32 {
         Ok(())
     } else {
@@ -266,7 +268,7 @@ pub fn open_regedit(key: &str) -> Result<(), String> {
     let data = win::wide(&long(&k));
     unsafe {
         use windows_sys::Win32::System::Registry::{RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ};
-        let mut h = 0;
+        let mut h = std::ptr::null_mut();
         if RegCreateKeyExW(HKEY_CURRENT_USER, win::wide(applet).as_ptr(), 0, std::ptr::null(), 0, KEY_SET_VALUE, std::ptr::null(), &mut h, std::ptr::null_mut()) == 0 {
             RegSetValueExW(h, win::wide("LastKey").as_ptr(), 0, REG_SZ, data.as_ptr() as *const u8, (data.len() * 2) as u32);
             RegCloseKey(h);
@@ -451,21 +453,14 @@ impl App {
     fn poll_shot(&mut self, ctx: &egui::Context) {
         let Some(s) = &mut self.shot else { return };
         if !s.requested && Instant::now() >= s.at {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+            let (file, window) = (s.file.clone(), ctx.clone());
+            ctx.request_screenshot(move |img| {
+                if let Err(e) = image::save_buffer(&file, img.as_raw(), img.width() as u32, img.height() as u32, image::ExtendedColorType::Rgba8) {
+                    settings::log(&format!("Screenshot failed: {}", e));
+                }
+                window.send_viewport_cmd(egui::ViewportCommand::Close);
+            });
             s.requested = true;
-        }
-        let img = ctx.input(|i| {
-            i.raw.events.iter().find_map(|e| match e {
-                egui::Event::Screenshot { image, .. } => Some(image.clone()),
-                _ => None,
-            })
-        });
-        if let Some(img) = img {
-            let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
-            if let Err(e) = image::save_buffer(&s.file, &bytes, img.size[0] as u32, img.size[1] as u32, image::ExtendedColorType::Rgba8) {
-                settings::log(&format!("Screenshot failed: {}", e));
-            }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         ctx.request_repaint_after(Duration::from_millis(50));
     }
@@ -674,8 +669,8 @@ impl App {
         }
     }
 
-    fn top_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Δ").size(24.0).strong().color(accent(ui)));
@@ -728,7 +723,7 @@ impl App {
                         .clicked()
                     {
                         match restart_as_admin() {
-                            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                            Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
                             Err(_) => self.info("Restart cancelled."),
                         }
                     }
@@ -738,7 +733,7 @@ impl App {
         });
     }
 
-    fn toast_bar(&mut self, ctx: &egui::Context) {
+    fn toast_bar(&mut self, ui: &mut egui::Ui) {
         let expired = self.toast.as_ref().is_some_and(|t| t.since.elapsed() > Duration::from_secs(if t.error { 20 } else { 8 }));
         if expired {
             self.toast = None;
@@ -746,7 +741,7 @@ impl App {
         let Some(t) = &self.toast else { return };
         let (text, error) = (t.text.clone(), t.error);
         let mut close = false;
-        egui::TopBottomPanel::bottom("toast").show(ctx, |ui| {
+        egui::Panel::bottom("toast").show(ui, |ui| {
             ui.horizontal(|ui| {
                 let c = if error { Color32::from_rgb(255, 110, 100) } else { accent(ui) };
                 ui.label(RichText::new(if error { "⚠" } else { "ℹ" }).color(c));
@@ -765,19 +760,22 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &ui.ctx().clone();
         self.poll_shot(ctx);
         self.poll_job();
         self.live.poll();
-        self.top_bar(ctx);
-        self.toast_bar(ctx);
+        self.top_bar(ui);
+        self.toast_bar(ui);
         // A snapshot dropped on the window opens
-        let dropped = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dsnap"))));
+        let dropped = ctx.input(|i| {
+            i.raw.dropped_files.iter().map(|f| f.path()).find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dsnap"))).map(|p| p.to_path_buf())
+        });
         if let Some(f) = dropped {
             self.open_snapshot(f.to_string_lossy().to_string());
         }
         let busy = self.busy();
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             ui.add_enabled_ui(!busy, |ui| match self.tab {
                 Tab::Snapshots => snapshots::show(self, ui),
                 Tab::Results => results::show(self, ui),

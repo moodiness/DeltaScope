@@ -42,7 +42,7 @@ pub fn end_process(pid: u32, image: &str, started: u64) -> Result<(), String> {
     }
     unsafe {
         let h: HANDLE = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h == 0 {
+        if h.is_null() {
             return Err(match win::last_error() {
                 5 => "access denied: it belongs to another account or to Windows (administrator rights may help)".to_string(),
                 87 => "it has already ended".to_string(),
@@ -229,8 +229,8 @@ mod tests {
                 assert_eq!(r.Direction().unwrap(), dir);
                 assert_eq!(r.Enabled().unwrap(), VARIANT_TRUE);
                 assert_eq!(r.Profiles().unwrap(), NET_FW_PROFILE2_ALL.0);
-                assert_eq!(r.Grouping().unwrap().to_string(), RULE_GROUP);
-                assert!(r.ApplicationName().unwrap().to_string().eq_ignore_ascii_case(&program));
+                assert_eq!(r.Grouping().unwrap().display().to_string(), RULE_GROUP);
+                assert!(r.ApplicationName().unwrap().display().to_string().eq_ignore_ascii_case(&program));
             }
             // The firewall's own commands see one rule, the same
             let seen = rules_seen_by_powershell(&name);

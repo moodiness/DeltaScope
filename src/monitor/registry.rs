@@ -139,7 +139,7 @@ fn is_missing(rc: u32) -> bool {
 fn open_key(path: &str, sam: u32) -> Result<RegKey, u32> {
     let (hive, sub) = win::split_reg_path(path).ok_or(ERROR_FILE_NOT_FOUND)?;
     let w = wide(sub);
-    let mut h: HKEY = 0;
+    let mut h: HKEY = std::ptr::null_mut();
     let rc = unsafe { RegOpenKeyExW(hive, w.as_ptr(), 0, sam | KEY_WOW64_64KEY, &mut h) };
     if rc == ERROR_SUCCESS {
         Ok(RegKey(h))
@@ -172,7 +172,7 @@ fn deleted(key: &RegKey) -> bool {
 /// Where a symbolic link points ("HKLM\..." or "HKU\..."); None for an ordinary key.
 fn link_target(parent: HKEY, name: &str) -> Option<String> {
     let w = wide(name);
-    let mut h: HKEY = 0;
+    let mut h: HKEY = std::ptr::null_mut();
     let rc = unsafe { RegOpenKeyExW(parent, w.as_ptr(), REG_OPTION_OPEN_LINK, KEY_QUERY_VALUE, &mut h) };
     if rc != ERROR_SUCCESS {
         return None;
@@ -581,7 +581,7 @@ impl Drop for Watch {
         // Stop the wait and let a running callback finish before the context goes; the key (which
         // ends the notification), the event and the context are closed after this.
         unsafe {
-            SetThreadpoolWait(self.wait, 0, null());
+            SetThreadpoolWait(self.wait, null_mut(), null());
             WaitForThreadpoolWaitCallbacks(self.wait, 1);
             CloseThreadpoolWait(self.wait);
         }

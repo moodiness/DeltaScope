@@ -56,10 +56,10 @@ fn open_root(letter: char) -> Option<Handle> {
             std::ptr::null(),
             OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS,
-            0,
+            std::ptr::null_mut(),
         )
     };
-    (h != INVALID_HANDLE_VALUE && h != 0).then_some(Handle(h))
+    (h != INVALID_HANDLE_VALUE && !h.is_null()).then_some(Handle(h))
 }
 
 /// (journal ID, oldest position still in the journal, next position)
@@ -188,9 +188,9 @@ pub fn refresh(path: &str, f: &mut crate::model::FileEntry) -> bool {
             std::ptr::null(),
             OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            0,
+            std::ptr::null_mut(),
         );
-        if h == INVALID_HANDLE_VALUE || h == 0 {
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
             return false;
         }
         let h = Handle(h);

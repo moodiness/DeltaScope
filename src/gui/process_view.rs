@@ -141,7 +141,7 @@ pub fn show(ui: &mut egui::Ui, p: &mut ProcPane, running: bool) {
     ui.label(RichText::new(note).small().weak());
     ui.separator();
 
-    egui::TopBottomPanel::bottom("proc-details").resizable(true).default_height(250.0).min_height(110.0).show_inside(ui, |ui| {
+    egui::Panel::bottom("proc-details").resizable(true).default_size(250.0).min_size(110.0).show(ui, |ui| {
         match p.selected().cloned() {
             Some(s) => details(ui, p, &s, running),
             None => {
@@ -150,7 +150,7 @@ pub fn show(ui: &mut egui::Ui, p: &mut ProcPane, running: bool) {
             }
         }
     });
-    egui::CentralPanel::default().show_inside(ui, |ui| table(ui, p));
+    egui::CentralPanel::default().show(ui, |ui| table(ui, p));
     p.actions.confirm(ui.ctx());
 }
 
