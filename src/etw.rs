@@ -2117,10 +2117,18 @@ mod tests {
             let mut child = std::process::Command::new("cmd.exe").args(["/c", "exit 3"]).spawn().expect("cmd");
             let pid = child.id();
             child.wait().expect("cmd ended");
-            std::thread::sleep(Duration::from_millis(2500));
-            assert!(t.event_count() > 0, "no event in 1.5 s");
-            let started = log.list();
-            let me = started.iter().find(|s| s.pid == pid).expect("cmd.exe traced");
+            // The trace delivers its events a second or more late, later still on a busy PC: wait
+            // for the command line and the exit code, up to 20 s
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let (started, me) = loop {
+                let started = log.list();
+                let me = started.iter().find(|s| s.pid == pid).cloned();
+                if me.as_ref().is_some_and(|s| s.command_line.is_some() && s.exit_code.is_some()) || Instant::now() > deadline {
+                    break (started, me.expect("cmd.exe traced"));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            };
+            assert!(t.event_count() > 0, "no event");
             println!(
                 "event trace: checked as administrator; kernel session {}, {} processes started, cmd.exe: command line {:?}, exit code {:?}",
                 t.traces_command_lines(),
