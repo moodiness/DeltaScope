@@ -313,13 +313,9 @@ fn new_snapshot(app: &mut App, ui: &mut egui::Ui) {
         });
     }
     // The list of known vulnerable drivers used, and its update: the only time DeltaScope goes online
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("Known vulnerable drivers: {}", crate::loldrivers::current().describe())).small().weak());
-        let b = ui.small_button("Update").on_hover_text("Downloads the latest list from www.loldrivers.io. DeltaScope connects to it only when you click here.");
-        if b.clicked() {
-            app.start_job("Updating the list of vulnerable drivers", false, |p| JobOutput::Message(crate::loldrivers::update(None, p)));
-        }
-    });
+    if super::driver_list(ui) {
+        app.update_driver_list();
+    }
 }
 
 fn saved(app: &mut App, ui: &mut egui::Ui) {

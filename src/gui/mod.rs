@@ -182,6 +182,27 @@ pub fn button_fill(ui: &egui::Ui) -> Color32 {
     }
 }
 
+/// The list of known vulnerable drivers in use, with the button that downloads the latest one (the
+/// only time DeltaScope goes online). A list not updated for more than STALE_DAYS days is pointed
+/// out. True when the button was clicked: the caller then starts `App::update_driver_list`.
+pub fn driver_list(ui: &mut egui::Ui) -> bool {
+    let list = crate::loldrivers::current();
+    let text = format!("Known vulnerable drivers: {}", list.describe());
+    let hover = "Downloads the latest list from www.loldrivers.io: DeltaScope connects to it only when you click here. The next checks and comparisons use it.";
+    // Wrapped: the button goes below the text where it does not fit beside it
+    ui.horizontal_wrapped(|ui| match list.age_days().filter(|&d| d > crate::loldrivers::STALE_DAYS) {
+        Some(days) => {
+            ui.label(RichText::new(format!("⚠ {} · not updated for {} days", text, days)).small().color(flag_color(ui)));
+            ui.button("⟳ Update").on_hover_text(hover).clicked()
+        }
+        None => {
+            ui.label(RichText::new(text).small().weak());
+            ui.small_button("Update").on_hover_text(hover).clicked()
+        }
+    })
+    .inner
+}
+
 pub fn card(ui: &egui::Ui) -> egui::Frame {
     egui::Frame::NONE
         .fill(ui.visuals().faint_bg_color)
@@ -514,6 +535,11 @@ impl App {
         self.start_job("Comparing the two versions", false, move |_| {
             JobOutput::TextDiff(crate::textdiff::diff_files(&old, &path).map(|d| Box::new(diff_view::DiffView::new(path, from, d))))
         });
+    }
+
+    /// Downloads the latest list of known vulnerable drivers.
+    pub fn update_driver_list(&mut self) {
+        self.start_job("Updating the list of vulnerable drivers", false, |p| JobOutput::Message(crate::loldrivers::update(None, p)));
     }
 
     /// Runs `work` on a background thread; its output is handled in `poll_job`.

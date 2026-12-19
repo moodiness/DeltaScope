@@ -3,7 +3,7 @@
 use eframe::egui::{self, RichText};
 
 use super::changes::{self, Counts, DetailAction, Filters, ProgramBox, Row, TableAction};
-use super::{accent, card, flag_color, open_file, App};
+use super::{accent, card, driver_list, flag_color, open_file, App};
 use crate::model::{Change, CompareResult};
 use crate::{compare, report, settings, text, undo, win};
 
@@ -28,6 +28,9 @@ pub struct ResultsView {
     pub history: Option<crate::history::Target>,
     /// The lines that changed in the selected file, asked for
     pub text_diff: Option<Box<Change>>,
+    /// The latest list of known vulnerable drivers, asked for; the tab that shows the view
+    /// downloads it.
+    pub update_driver_list: bool,
 }
 
 impl ResultsView {
@@ -59,6 +62,7 @@ impl ResultsView {
             id: "result",
             history: None,
             text_diff: None,
+            update_driver_list: false,
         };
         v.refilter();
         v.selected = v.filtered.first().copied();
@@ -156,6 +160,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         return;
     };
     let msg = view(v, ui, true);
+    let update_driver_list = std::mem::take(&mut v.update_driver_list);
     let history = v.history.take().map(|t| {
         let (a, b) = (&v.res.a, &v.res.b);
         // The snapshots of the PC compared, next to the newer one
@@ -169,6 +174,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     if let Some(c) = text_diff {
         app.show_text_diff(&c);
+    }
+    if update_driver_list {
+        app.update_driver_list();
     }
     if let Some(m) = msg {
         report(app, m);
@@ -269,6 +277,10 @@ pub fn view(v: &mut ResultsView, ui: &mut egui::Ui, header: bool) -> Option<Resu
             }
         });
     });
+    // A security check: the list its drivers are compared with, and its update
+    if v.res.audit && v.res.b.has_system && driver_list(ui) {
+        v.update_driver_list = true;
+    }
     if !v.res.warnings.is_empty() {
         egui::CollapsingHeader::new(RichText::new(format!("ℹ {}", text::plural(v.res.warnings.len() as u64, "note"))).color(accent(ui)))
             .id_salt(format!("{}-notes", v.id))

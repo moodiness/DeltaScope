@@ -456,6 +456,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if let Some((t, file, machine)) = history {
         app.show_history(t, crate::history::folders_around(&file), machine);
     }
+    if app.browse.open.as_mut().and_then(|b| b.system.as_mut()).is_some_and(|v| std::mem::take(&mut v.update_driver_list)) {
+        app.update_driver_list();
+    }
     if close {
         app.browse.open = None;
     }

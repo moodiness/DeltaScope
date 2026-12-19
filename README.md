@@ -154,7 +154,8 @@ programs are not signed: the first time, Windows SmartScreen may say that it pro
 - **Known vulnerable and malicious drivers**: the security check, comparisons and the live monitor
   flag drivers, loaded kernel modules and `.sys` files whose SHA-256 or Authenticode hash is in the
   LOLDrivers list. The list is built in; `DeltaScope-cli update-driver-list` or the Update button
-  downloads the latest one, and that is the only time DeltaScope goes online.
+  (in the Snapshots tab and above each security check) downloads the latest one, and that is the
+  only time DeltaScope goes online. The window points out a list not updated for 30 days.
 - **Watching in the background**, from an icon in the notification area: a log of the changes per
   day (30 days kept), copies of new files, a notification for each point of interest, and a
   snapshot each day (the last 7 kept). It can start with Windows (an option, for your account only).

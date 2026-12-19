@@ -38,6 +38,10 @@ const MAX_FEED: usize = 256 << 20;
 const MIN_DRIVERS: usize = 100;
 const MIN_HASHES: usize = 500;
 const MAX_NAME: usize = 100;
+/// A list not updated for longer is pointed out in the window.
+pub const STALE_DAYS: u64 = 30;
+/// FILETIME ticks per day.
+const DAY_TICKS: u64 = 86_400 * 10_000_000;
 /// Files larger than this are not hashed (driver samples are far smaller).
 const MAX_FILE: u64 = 256 << 20;
 /// Files up to this size are read at once; larger ones are read in parts, by one thread per hash.
@@ -97,6 +101,9 @@ pub struct DriverList {
     pub date: String,
     /// Downloaded into the data folder, rather than built in.
     pub downloaded: bool,
+    /// When this PC last got the list from LOLDrivers (FILETIME, UTC; 0: never): when the
+    /// downloaded file was saved, even when the built-in list, newer, stays in use.
+    pub fetched: u64,
     pub drivers: Vec<KnownDriver>,
     /// Hash lines of the file (a hash shared by several drivers is listed under each).
     pub hash_lines: usize,
@@ -181,6 +188,14 @@ impl DriverList {
         )
     }
 
+    /// Days since the list was last known to be the latest: since LOLDrivers published it, or
+    /// since this PC last downloaded it, whichever is later. None when its date cannot be read.
+    pub fn age_days(&self) -> Option<u64> {
+        // The fields of a UTC date give UTC ticks
+        let published = crate::timeline::parse_local(self.date.get(..19)?)?;
+        Some(crate::win::filetime_now().saturating_sub(published.max(self.fetched)) / DAY_TICKS)
+    }
+
     /// Enough drivers and hashes to be a real list, and not far fewer than `reference`.
     fn plausible(&self, reference: &DriverList) -> Result<(), String> {
         if self.drivers.len() < MIN_DRIVERS || self.hash_lines < MIN_HASHES {
@@ -258,6 +273,8 @@ fn load() -> DriverList {
     let builtin = builtin();
     let path = list_file();
     let Ok(bytes) = fs::read(&path) else { return builtin };
+    // When the file was saved: when this PC last got the list from LOLDrivers
+    let fetched = fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(system_time_ticks).unwrap_or(0);
     let read = std::str::from_utf8(&bytes)
         .map_err(|e| e.to_string())
         .and_then(DriverList::parse)
@@ -265,9 +282,10 @@ fn load() -> DriverList {
     match read {
         Ok(mut l) if l.date >= builtin.date => {
             l.downloaded = true;
+            l.fetched = fetched;
             l
         }
-        Ok(_) => builtin,
+        Ok(_) => DriverList { fetched, ..builtin },
         Err(e) => {
             settings::log(&format!("{} is not usable, the built-in list of vulnerable drivers is used instead: {}", path.display(), e));
             builtin
@@ -689,9 +707,14 @@ fn filetime_utc_text(ft: u64) -> Option<String> {
     (unsafe { FileTimeToSystemTime(&f, &mut st) } != 0).then(|| utc_text(&st))
 }
 
-fn system_time_utc_text(t: SystemTime) -> Option<String> {
+/// A time of the file system as FILETIME ticks (UTC).
+fn system_time_ticks(t: SystemTime) -> Option<u64> {
     let d = t.duration_since(SystemTime::UNIX_EPOCH).ok()?;
-    filetime_utc_text(d.as_secs() * 10_000_000 + u64::from(d.subsec_nanos() / 100) + 116_444_736_000_000_000)
+    Some(d.as_secs() * 10_000_000 + u64::from(d.subsec_nanos() / 100) + 116_444_736_000_000_000)
+}
+
+fn system_time_utc_text(t: SystemTime) -> Option<String> {
+    filetime_utc_text(system_time_ticks(t)?)
 }
 
 /// Downloads the latest list from www.loldrivers.io, or reads a drivers.json downloaded
@@ -727,7 +750,8 @@ pub fn update(from: Option<&str>, p: &ScanProgress) -> Result<String, String> {
     }
     let malicious = list.drivers.iter().filter(|d| d.malicious).count() as u64;
     let hashes = list.hash_lines as u64;
-    let list = DriverList { downloaded: true, ..list };
+    let now = crate::win::filetime_now();
+    let list = DriverList { downloaded: true, fetched: now, ..list };
     let mut msg = format!(
         "List of known vulnerable and malicious drivers updated: {}, {} of them malicious, {} hashes. Saved in {}.",
         list.describe(),
@@ -739,7 +763,7 @@ pub fn update(from: Option<&str>, p: &ScanProgress) -> Result<String, String> {
         Arc::new(list)
     } else {
         msg.push_str(&format!(" The built-in list is newer ({}): it stays in use.", builtin.describe()));
-        Arc::new(builtin)
+        Arc::new(DriverList { fetched: now, ..builtin })
     };
     *LIST.write().unwrap_or_else(|e| e.into_inner()) = Some(used);
     Ok(msg)
@@ -1186,6 +1210,20 @@ mod tests {
             }
         }
         DriverList::parse(&t).unwrap()
+    }
+
+    /// A list counts as the latest from its download on, even when LOLDrivers published it long
+    /// before: updating clears the warning about an old list.
+    #[test]
+    fn list_age_counts_from_the_last_download() {
+        let now = crate::win::filetime_now();
+        let mut l = crafted_list(&[(TEST_ID, false, "first.sys", &[[1u8; 32]])]);
+        l.date = filetime_utc_text(now - 45 * DAY_TICKS).unwrap();
+        assert_eq!(l.age_days(), Some(45));
+        l.fetched = now - 2 * DAY_TICKS;
+        assert_eq!(l.age_days(), Some(2));
+        l.date = "not a date".into();
+        assert_eq!(l.age_days(), None);
     }
 
     #[test]
