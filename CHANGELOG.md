@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.3.0](https://github.com/moodiness/DeltaScope/compare/v1.2.0...v1.3.0) (2026-12-19)
+
+
+### Features
+
+* check for new versions once a day, if the user agrees ([f53712d](https://github.com/moodiness/DeltaScope/commit/f53712dac1741ee0833f0de437cb1152c8a279c2))
+
+
+### Bug Fixes
+
+* **gui:** keep the top bar from overlapping in narrow windows ([ce744f1](https://github.com/moodiness/DeltaScope/commit/ce744f1c6b66abca15d99c2f7515072a172b1fab))
+
 ## [1.2.0](https://github.com/moodiness/DeltaScope/compare/v1.1.0...v1.2.0) (2026-12-19)
 
 
