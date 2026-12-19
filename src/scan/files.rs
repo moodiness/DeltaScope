@@ -6,7 +6,7 @@
 //! case (case-sensitive folders) are ordered by their UTF-8 bytes, so the output is deterministic.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -28,7 +28,8 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use super::mft;
 use crate::model::{
-    is_under, name_eq, path_cmp, path_combine, DirRecord, FileEntry, JournalWrites, ScanProgress, VolumeJournal,
+    is_under, name_eq, path_cmp, path_combine, volume_root_len, DirRecord, FileEntry, JournalWrites, ScanProgress, SecurityTable,
+    VolumeJournal, EFI_LABEL,
 };
 use crate::win;
 
@@ -48,6 +49,9 @@ pub struct FileScanOutput {
     pub journals: Vec<VolumeJournal>,
     /// The files those journals knew to be written before the scan started.
     pub journal_writes: Vec<JournalWrites>,
+    /// The owners and access lists of the security IDs of the files read through the master file
+    /// table, per volume.
+    pub security: Vec<SecurityTable>,
 }
 
 /// Scans the folders below `roots` (absolute, normalized, sorted with `path_cmp`, not nested),
@@ -150,12 +154,30 @@ pub(crate) fn scan_files_with(
             )),
         }
     }
+    // The security IDs of each volume read through its master file table, with a few files that
+    // have each, to read its descriptor from once the files are read
+    let mut secs: HashMap<String, HashMap<u32, Vec<String>>> = HashMap::new();
     let outer_sink = sink;
     let sink = &mut |mut d: DirRecord| {
         let ids = d.path.get(..2).and_then(|v| written.iter().find(|(vol, _)| vol.eq_ignore_ascii_case(v)));
         if let Some((_, ids)) = ids {
             for f in d.files.iter_mut().filter(|f| f.id != 0 && ids.contains(&f.id)) {
                 crate::usn::refresh(&path_combine(&d.path, &f.name), f);
+            }
+        }
+        if let Some(vol) = d.path.get(..2).filter(|_| d.sec != 0 || d.files.iter().any(|f| f.sec != 0)) {
+            let ids = secs.entry(vol.to_ascii_uppercase()).or_default();
+            if d.sec != 0 {
+                let paths = ids.entry(d.sec).or_default();
+                if paths.len() < crate::perms::MAX_TRIES {
+                    paths.push(d.path.clone());
+                }
+            }
+            for f in d.files.iter().filter(|f| f.sec != 0) {
+                let paths = ids.entry(f.sec).or_default();
+                if paths.len() < crate::perms::MAX_TRIES {
+                    paths.push(path_combine(&d.path, &f.name));
+                }
             }
         }
         outer_sink(d)
@@ -245,23 +267,40 @@ pub(crate) fn scan_files_with(
         .collect();
 
     out.method = describe_methods(&used, if use_mft { METHOD_MFT } else { METHOD_WALK });
+    // Not `ctx.stopped()`: the helper threads are told to stop whenever the scope ends
+    if !progress.cancelled() {
+        let mut vols: Vec<(String, HashMap<u32, Vec<String>>)> = secs.into_iter().collect();
+        vols.sort_by(|a, b| a.0.cmp(&b.0));
+        out.security = vols.into_iter().map(|(vol, ids)| crate::perms::file_table(&vol, ids)).collect();
+    }
     out
 }
 
-/// "C:\Windows\" -> "C:\Windows", "c:" -> "c:\".
+/// "C:\Windows\" -> "C:\Windows", "c:" -> "c:\", "\\?\Volume{…}" -> "\\?\Volume{…}\".
 fn normalize_dir(p: &str) -> String {
     let t = p.trim();
     let t = t.trim_end_matches('\\');
     if t.len() == 2 && t.as_bytes()[1] == b':' {
         return format!("{}\\", t);
     }
+    if volume_root_len(t).is_some_and(|n| t.len() < n) {
+        return format!("{}\\", t);
+    }
     t.to_string()
 }
 
-/// "C:" for drive paths, "\\server\share" for UNC paths.
+/// "C:" for drive paths, "\\server\share" for UNC paths, "EFI system partition" or the volume
+/// root ("\\?\Volume{…}\") for volumes without a drive letter.
 fn volume_label(root: &str) -> String {
     if let Some(l) = mft::drive_letter(root) {
         return format!("{}:", l.to_ascii_uppercase());
+    }
+    if let Some(n) = volume_root_len(root) {
+        let volume = root.get(..n).unwrap_or(root);
+        if win::efi_partition().is_some_and(|e| name_eq(&e, volume)) {
+            return EFI_LABEL.to_string();
+        }
+        return volume.to_string();
     }
     if let Some(rest) = root.strip_prefix(r"\\") {
         let mut parts = rest.splitn(3, '\\');
@@ -1007,6 +1046,7 @@ fn emit_walk(root: Arc<Node>, ctx: &WalkCtx, ids: bool, sink: &mut dyn FnMut(Dir
                 streams: Vec::new(),
                 id: id(f.id),
                 backdated: 0,
+                sec: 0,
             })
             .collect();
         sink(DirRecord {
@@ -1018,6 +1058,7 @@ fn emit_walk(root: Arc<Node>, ctx: &WalkCtx, ids: bool, sink: &mut dyn FnMut(Dir
             ctime: meta.ctime,
             mtime: meta.mtime,
             id: id(meta.id),
+            sec: 0,
         });
     }
 }
@@ -1042,11 +1083,134 @@ mod tests {
         );
     }
 
+    /// A folder reached through the GUID path of its volume ("\\?\Volume{…}\…") is walked like
+    /// through its drive letter.
+    #[test]
+    fn walks_a_volume_by_its_guid_path() {
+        use windows_sys::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
+        let dir = std::env::temp_dir().join(format!("deltascope-volume-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), b"abc").unwrap();
+        std::fs::write(dir.join("sub").join("b.exe"), b"MZ").unwrap();
+        let path = dir.to_string_lossy().to_string();
+        let mut name = [0u16; 64];
+        let ok = unsafe { GetVolumeNameForVolumeMountPointW(win::wide(&path[..3]).as_ptr(), name.as_mut_ptr(), name.len() as u32) };
+        assert!(ok != 0);
+        let volume = win::from_wide(&name);
+        let by_guid = crate::scan::normalize_file_roots(&[format!("{}{}", volume, &path[3..])]);
+        let walk = |root: &[String]| {
+            let mut out: Vec<DirRecord> = Vec::new();
+            scan_files_with(root, &[], false, 2, &ScanProgress::new(), &mut |d| out.push(d));
+            out
+        };
+        let (a, b) = (walk(std::slice::from_ref(&path)), walk(&by_guid));
+        let shown = |v: &[DirRecord], root: &str| {
+            v.iter()
+                .map(|d| (d.path[root.len()..].to_string(), d.files.iter().map(|f| (f.name.clone(), f.size)).collect::<Vec<_>>()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&b, &by_guid[0]), shown(&a, &path));
+        assert_eq!(b[1].path, format!(r"{}\sub", by_guid[0]));
+        // The volume root itself: a folder whose parent is nothing
+        assert_eq!(crate::model::path_parent(&b[0].path[..volume.len()]), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// As administrator: the EFI system partition is found, its files listed, and the signature of
+    /// the Windows boot manager checked there.
+    #[test]
+    fn efi_system_partition() {
+        let Some(efi) = win::efi_partition() else {
+            println!("EFI system partition: none found");
+            return;
+        };
+        assert!(crate::model::volume_root_len(&efi) == Some(efi.len()), "not a volume root");
+        if !win::is_admin() {
+            println!("EFI system partition: found, not read without administrator rights");
+            return;
+        }
+        let roots = crate::scan::normalize_file_roots(std::slice::from_ref(&efi));
+        assert_eq!(roots, vec![efi.clone()]);
+        let mut recs: Vec<DirRecord> = Vec::new();
+        let t = std::time::Instant::now();
+        let out = scan_files(&roots, &[], true, &ScanProgress::new(), &mut |d| recs.push(d));
+        let files: usize = recs.iter().map(|d| d.files.len()).sum();
+        let boot: Vec<String> = recs
+            .iter()
+            .flat_map(|d| d.files.iter().map(move |f| path_combine(&d.path, &f.name)))
+            .filter(|p| p.to_ascii_lowercase().ends_with(".efi"))
+            .collect();
+        println!(
+            "EFI system partition: {} folders, {} files, {} .efi files, {} denied, read in {} ms with: {}",
+            recs.len(),
+            files,
+            boot.len(),
+            recs.iter().filter(|d| d.denied).count(),
+            t.elapsed().as_millis(),
+            out.method
+        );
+        assert_eq!(recs[0].path, efi);
+        assert!(!recs[0].denied, "the root of the EFI system partition could not be listed");
+        assert_eq!(volume_label(&efi), EFI_LABEL);
+        if let Some(manager) = boot.iter().find(|p| p.to_ascii_lowercase().ends_with(r"\efi\microsoft\boot\bootmgfw.efi")) {
+            let s = crate::signature::check(manager);
+            println!("bootmgfw.efi: signed {}, valid {}, catalog {}, {}", s.signed, s.valid, s.catalog, s.text);
+        }
+    }
+
+    /// As administrator: what reading the descriptors of the security IDs costs on the system
+    /// drive, read through its master file table.
+    #[test]
+    #[ignore]
+    fn file_permissions_cost() {
+        if !win::is_admin() {
+            println!("needs administrator rights");
+            return;
+        }
+        let root = crate::scan::system_drive();
+        let mut ids: HashMap<u32, Vec<String>> = HashMap::new();
+        let (mut files, mut known) = (0u64, 0u64);
+        let t = std::time::Instant::now();
+        let out = scan_files(std::slice::from_ref(&root), &[], true, &ScanProgress::new(), &mut |d| {
+            for f in &d.files {
+                files += 1;
+                if f.sec != 0 {
+                    known += 1;
+                    let paths = ids.entry(f.sec).or_default();
+                    if paths.len() < crate::perms::MAX_TRIES {
+                        paths.push(path_combine(&d.path, &f.name));
+                    }
+                }
+            }
+        });
+        let total = t.elapsed();
+        let n = ids.len();
+        let t = std::time::Instant::now();
+        let table = crate::perms::file_table(&root[..2], ids);
+        println!(
+            "file permissions: {} files, {} with a security ID, {} IDs, {} descriptors read ({} in the scan), {} names; scan {:.2} s with: {}, descriptors again {:.2} s",
+            files,
+            known,
+            n,
+            table.entries.len(),
+            out.security.iter().map(|t| t.entries.len()).sum::<usize>(),
+            table.names.len(),
+            total.as_secs_f64(),
+            out.method,
+            t.elapsed().as_secs_f64()
+        );
+        assert!(known > files / 2 && table.entries.len() > n / 2);
+    }
+
     #[test]
     fn names_and_labels() {
         assert_eq!(normalize_dir("C:\\Windows\\"), "C:\\Windows");
         assert_eq!(normalize_dir("c:"), "c:\\");
         assert_eq!(normalize_dir("C:\\"), "C:\\");
+        assert_eq!(normalize_dir(r"\\?\Volume{x}"), r"\\?\Volume{x}\");
+        assert_eq!(normalize_dir(r"\\?\Volume{x}\EFI\"), r"\\?\Volume{x}\EFI");
+        assert_eq!(volume_label(r"\\?\Volume{x}\EFI"), r"\\?\Volume{x}\");
         assert_eq!(volume_label("c:\\x"), "C:");
         assert_eq!(volume_label("\\\\srv\\share\\dir"), "\\\\srv\\share");
         assert_eq!(name_order("a", "B"), Ordering::Less);

@@ -158,6 +158,7 @@ pub(crate) fn file_info(path: &str) -> Option<FileEntry> {
         streams: Vec::new(),
         id: 0,
         backdated: 0,
+        sec: 0,
     })
 }
 
@@ -622,6 +623,7 @@ fn parse(root: &str, data: &[u8], extended: bool) -> Vec<Raw> {
             streams: Vec::new(),
             id: 0,
             backdated: 0,
+            sec: 0,
         });
         out.push(Raw { action, path, info });
         if next == 0 {

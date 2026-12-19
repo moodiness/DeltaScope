@@ -93,6 +93,8 @@ pub struct Settings {
     pub system: bool,
     pub signatures: bool,
     pub prefer_mft: bool,
+    /// Snapshots taken as administrator also read the EFI system partition, which has no drive letter.
+    pub efi: bool,
     pub hide_noise: bool,
     /// Live monitor: also watch these categories
     pub live_files: bool,
@@ -126,6 +128,7 @@ impl Default for Settings {
             system: true,
             signatures: true,
             prefer_mft: true,
+            efi: true,
             hide_noise: true,
             live_files: true,
             live_registry: true,
@@ -167,6 +170,7 @@ impl Settings {
                 "system" => s.system = b,
                 "signatures" => s.signatures = b,
                 "mft" => s.prefer_mft = b,
+                "efi" => s.efi = b,
                 "hide_noise" => s.hide_noise = b,
                 "live_files" => s.live_files = b,
                 "live_registry" => s.live_registry = b,
@@ -191,13 +195,14 @@ impl Settings {
         s
     }
 
-    /// The folders and drives a snapshot reads.
+    /// The folders and drives a snapshot reads, and the EFI system partition when it reads some
+    /// and runs as administrator (see `efi`).
     pub fn file_roots(&self) -> Vec<String> {
-        if self.all_drives {
-            crate::scan::fixed_drives()
-        } else {
-            self.roots.clone()
+        let mut roots = if self.all_drives { crate::scan::fixed_drives() } else { self.roots.clone() };
+        if self.efi && !roots.is_empty() && crate::win::is_admin() {
+            roots.extend(crate::win::efi_partition());
         }
+        roots
     }
 
     pub fn save(&self) {
@@ -208,6 +213,7 @@ impl Settings {
             t.push_str(&format!("root={}\r\n", r));
         }
         t.push_str(&format!("registry={}\r\nsystem={}\r\nsignatures={}\r\nmft={}\r\n", b(self.registry), b(self.system), b(self.signatures), b(self.prefer_mft)));
+        t.push_str(&format!("efi={}\r\n", b(self.efi)));
         t.push_str(&format!(
             "hide_noise={}\r\nlive_files={}\r\nlive_registry={}\r\nlive_system={}\r\nlive_network={}\r\n",
             b(self.hide_noise),

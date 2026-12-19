@@ -567,7 +567,12 @@ fn header(ui: &mut egui::Ui, b: &mut Browse, open_file: &mut Option<String>, clo
             (
                 Section::Files,
                 if h.has_files {
-                    format!("📁 Files of {} · {} in {} folders", places(&h.file_roots), text::num(b.c.files.len() as u64), text::num(b.folders.0))
+                    format!(
+                        "📁 Files of {} · {} in {} folders",
+                        places(&h.file_roots.iter().map(|r| h.root_label(r)).collect::<Vec<_>>()),
+                        text::num(b.c.files.len() as u64),
+                        text::num(b.folders.0)
+                    )
                 } else {
                     "📁 Files · not read".to_string()
                 },
@@ -575,7 +580,7 @@ fn header(ui: &mut egui::Ui, b: &mut Browse, open_file: &mut Option<String>, clo
                 if h.has_files {
                     format!(
                         "Its folders and files, in {}: the drives and folders chosen when the snapshot was taken.{}",
-                        h.file_roots.join(", "),
+                        h.roots_text(", "),
                         unread(b.folders.1, "of these folders")
                     )
                 } else {

@@ -176,6 +176,9 @@ impl Undo {
         for c in changes.iter().filter(|c| c.is_dir && c.kind == ChangeKind::Added) {
             self.added_key(c);
         }
+        for c in changes.iter().filter(|c| !c.is_dir && c.value_name.is_none()) {
+            self.permissions(c, "registry key");
+        }
         self.values(changes);
         for c in changes.iter().filter(|c| c.is_dir && c.kind == ChangeKind::Deleted) {
             self.deleted_key(c);
@@ -215,7 +218,7 @@ impl Undo {
     fn values(&mut self, changes: &[&Change]) {
         let mut groups: Vec<(&str, Vec<&Change>)> = Vec::new();
         let mut group_index: HashMap<String, usize> = HashMap::new();
-        for c in changes.iter().copied().filter(|c| !c.is_dir) {
+        for c in changes.iter().copied().filter(|c| !c.is_dir && c.value_name.is_some()) {
             let i = *group_index.entry(fold(&c.key_path)).or_insert_with(|| {
                 groups.push((c.key_path.as_str(), Vec::new()));
                 groups.len() - 1
@@ -315,6 +318,10 @@ impl Undo {
     /// An added file or folder is deleted, after stopping the processes running from it.
     /// The content of modified or deleted files cannot come back.
     fn file(&mut self, c: &Change) {
+        self.permissions(c, if c.is_dir { "folder" } else { "file" });
+        if c.props.len() == 1 && c.props[0].name == crate::compare::PERMISSIONS {
+            return;
+        }
         if !c.old_path.is_empty() {
             self.moved(c);
             return;
@@ -395,6 +402,13 @@ impl Undo {
                 self.stop.lines.push(s);
             }
             self.files.lines.push(cmd);
+        }
+    }
+
+    /// Permissions that changed are not put back: what they were goes to the list to check by hand.
+    fn permissions(&mut self, c: &Change, what: &str) {
+        if let Some(p) = c.props.iter().find(|p| p.name == crate::compare::PERMISSIONS) {
+            self.manual.push(format!("Permissions of the {} {} changed; they were: {}", what, c.path, p.before));
         }
     }
 

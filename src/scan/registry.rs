@@ -1,17 +1,20 @@
-//! Registry scanner: reads every key and value below the chosen roots, using all CPU cores.
+//! Registry scanner: reads every key and value below the chosen roots, using all CPU cores, and
+//! each key's owner and access list (its security descriptor), numbered once per descriptor.
 
+use std::collections::HashMap;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::Ordering as AtomicOrdering;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use rayon::prelude::*;
-use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME};
+use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME};
+use windows_sys::Win32::Security::{GetSecurityDescriptorLength, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryInfoKeyW, HKEY, HKEY_CURRENT_USER,
+    RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegGetKeySecurity, RegOpenKeyExW, RegQueryInfoKeyW, HKEY, HKEY_CURRENT_USER,
     HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_WOW64_64KEY,
 };
 
-use crate::model::{is_under, path_cmp, RegKeyRecord, RegValue, ScanProgress};
+use crate::model::{is_under, path_cmp, RegKeyRecord, RegValue, ScanProgress, SecurityTable, REGISTRY_SECURITY};
 use crate::snapshot::Enc;
 use crate::win::{self, wide};
 
@@ -68,7 +71,7 @@ fn current_user_keys() -> Vec<String> {
 /// ("HKLM\SOFTWARE"...).
 fn hive_roots(hive: HKEY, label: &str, seen: &mut Vec<String>) -> Vec<String> {
     let Some(k) = open(hive, "") else { return Vec::new() };
-    let (_, names) = read_key(k.0, label, &mut Bufs::new());
+    let (_, names) = read_key(k.0, label, &mut Bufs::new(), None);
     let mut out = Vec::new();
     for name in names {
         if label == "HKLM" && NEVER_READ.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
@@ -135,16 +138,72 @@ struct Bufs {
     name: Vec<u16>,
     data: Vec<u8>,
     sub: Vec<u16>,
+    /// A key's security descriptor, and the last one numbered with its number: a key usually
+    /// has the descriptor of the key read before it, its parent or a sibling.
+    sd: Vec<u8>,
+    last: (u32, Vec<u8>),
 }
 
 impl Bufs {
     fn new() -> Bufs {
-        Bufs { name: vec![0; 260], data: vec![0; 4096], sub: vec![0; 260] }
+        Bufs { name: vec![0; 260], data: vec![0; 4096], sub: vec![0; 260], sd: vec![0; 1024], last: (0, Vec::new()) }
     }
 }
 
-/// Reads one key: its record (values sorted by name) and its subkey names (sorted).
-fn read_key(h: HKEY, path: &str, b: &mut Bufs) -> (RegKeyRecord, Vec<String>) {
+/// The security descriptors (owner and access list) of the keys a scan read, numbered from 1 in
+/// the order they were first seen. The registry keeps each descriptor once for all the keys that
+/// share it, so there are few of them.
+#[derive(Default)]
+pub struct KeySecurity {
+    numbers: Mutex<HashMap<Vec<u8>, u32>>,
+}
+
+impl KeySecurity {
+    /// The number of the descriptor of an open key; 0 when it cannot be read.
+    fn number(&self, h: HKEY, b: &mut Bufs) -> u32 {
+        loop {
+            let mut len = b.sd.len() as u32;
+            let rc = unsafe {
+                RegGetKeySecurity(h, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, b.sd.as_mut_ptr().cast(), &mut len)
+            };
+            if rc == ERROR_INSUFFICIENT_BUFFER && len as usize > b.sd.len() && len < (1 << 20) {
+                b.sd.resize(len as usize, 0);
+                continue;
+            }
+            if rc != ERROR_SUCCESS {
+                return 0;
+            }
+            let n = (unsafe { GetSecurityDescriptorLength(b.sd.as_mut_ptr().cast()) } as usize).min(b.sd.len());
+            let sd = &b.sd[..n];
+            if b.last.0 != 0 && b.last.1 == sd {
+                return b.last.0;
+            }
+            let id = {
+                let mut m = self.numbers.lock().unwrap_or_else(|e| e.into_inner());
+                let next = m.len() as u32 + 1;
+                *m.entry(sd.to_vec()).or_insert(next)
+            };
+            b.last = (id, sd.to_vec());
+            return id;
+        }
+    }
+
+    /// The descriptors in SDDL, with the names of the accounts they give by SID.
+    pub fn table(self) -> SecurityTable {
+        let numbers = self.numbers.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut entries: Vec<(u32, String)> = numbers
+            .into_iter()
+            .filter_map(|(mut sd, id)| unsafe { crate::perms::sddl_of(sd.as_mut_ptr().cast()) }.map(|s| (id, s)))
+            .collect();
+        entries.sort_unstable_by_key(|e| e.0);
+        let names = crate::perms::account_names(entries.iter().map(|e| e.1.as_str()));
+        SecurityTable { scope: REGISTRY_SECURITY.to_string(), entries, names }
+    }
+}
+
+/// Reads one key: its record (values sorted by name, security descriptor numbered in `sec`) and
+/// its subkey names (sorted).
+fn read_key(h: HKEY, path: &str, b: &mut Bufs, sec: Option<&KeySecurity>) -> (RegKeyRecord, Vec<String>) {
     let mut rec = RegKeyRecord { path: path.to_string(), ..Default::default() };
     let (mut nsub, mut maxsub, mut nval, mut maxname, mut maxval) = (0u32, 0u32, 0u32, 0u32, 0u32);
     let mut ft: FILETIME = unsafe { std::mem::zeroed() };
@@ -169,6 +228,9 @@ fn read_key(h: HKEY, path: &str, b: &mut Bufs) -> (RegKeyRecord, Vec<String>) {
         return (rec, Vec::new());
     }
     rec.mtime = crate::win::ft_to_u64(&ft);
+    if let Some(s) = sec {
+        rec.sec = s.number(h, b);
+    }
     if nval > 0 {
         if b.name.len() < maxname as usize + 2 {
             b.name.resize(maxname as usize + 2, 0);
@@ -254,11 +316,19 @@ fn denied(path: String) -> RegKeyRecord {
 }
 
 /// Depth-first walk on the current thread.
-fn walk(p: &ScanProgress, h: HKEY, path: &str, depth: u32, b: &mut Bufs, sink: &mut dyn FnMut(&RegKeyRecord)) {
+fn walk(
+    p: &ScanProgress,
+    h: HKEY,
+    path: &str,
+    depth: u32,
+    b: &mut Bufs,
+    sec: Option<&KeySecurity>,
+    sink: &mut dyn FnMut(&RegKeyRecord),
+) {
     if p.cancelled() {
         return;
     }
-    let (rec, names) = read_key(h, path, b);
+    let (rec, names) = read_key(h, path, b, sec);
     note(p, &rec);
     sink(&rec);
     if depth >= MAX_DEPTH {
@@ -270,24 +340,24 @@ fn walk(p: &ScanProgress, h: HKEY, path: &str, depth: u32, b: &mut Bufs, sink: &
             continue;
         }
         match open(h, &name) {
-            Some(k) => walk(p, k.0, &child, depth + 1, b, sink),
+            Some(k) => walk(p, k.0, &child, depth + 1, b, sec, sink),
             None => sink(&denied(child)),
         }
     }
 }
 
 /// Like `walk`, but the first levels are processed in parallel. Returns encoded blobs in depth-first order.
-fn walk_parallel(p: &ScanProgress, h: HKEY, path: &str, depth: u32) -> Vec<Vec<u8>> {
+fn walk_parallel(p: &ScanProgress, h: HKEY, path: &str, depth: u32, sec: Option<&KeySecurity>) -> Vec<Vec<u8>> {
     let mut enc = Enc::new();
     let mut b = Bufs::new();
     if depth >= PARALLEL_DEPTH {
-        walk(p, h, path, depth, &mut b, &mut |r| enc.key(r));
+        walk(p, h, path, depth, &mut b, sec, &mut |r| enc.key(r));
         return vec![enc.take()];
     }
     if p.cancelled() {
         return Vec::new();
     }
-    let (rec, names) = read_key(h, path, &mut b);
+    let (rec, names) = read_key(h, path, &mut b, sec);
     note(p, &rec);
     enc.key(&rec);
     let mut out = vec![enc.take()];
@@ -301,7 +371,7 @@ fn walk_parallel(p: &ScanProgress, h: HKEY, path: &str, depth: u32) -> Vec<Vec<u
                 return Vec::new();
             }
             match open(parent as HKEY, name) {
-                Some(k) => walk_parallel(p, k.0, &child, depth + 1),
+                Some(k) => walk_parallel(p, k.0, &child, depth + 1, sec),
                 None => {
                     let mut e = Enc::new();
                     e.key(&denied(child));
@@ -331,8 +401,15 @@ pub fn normalize_roots(roots: &[String]) -> Vec<String> {
 }
 
 /// Scans the roots (e.g. "HKCU", "HKLM\SOFTWARE") and passes encoded record blobs to `sink`
-/// in depth-first order. Returns warnings.
-pub fn scan(roots: &[String], p: &ScanProgress, sink: &mut dyn FnMut(&[u8])) -> Vec<String> {
+/// in depth-first order. Returns warnings, and the security descriptors the keys refer to.
+pub fn scan(roots: &[String], p: &ScanProgress, sink: &mut dyn FnMut(&[u8])) -> (Vec<String>, SecurityTable) {
+    let sec = KeySecurity::default();
+    let warnings = scan_with(roots, p, Some(&sec), sink);
+    (warnings, sec.table())
+}
+
+/// `scan`, reading the keys' security descriptors into `sec` when there is one.
+fn scan_with(roots: &[String], p: &ScanProgress, sec: Option<&KeySecurity>, sink: &mut dyn FnMut(&[u8])) -> Vec<String> {
     let mut warnings = Vec::new();
     let timing = std::env::var_os("DELTASCOPE_REG_TIMING").is_some();
     for root in normalize_roots(roots) {
@@ -352,7 +429,7 @@ pub fn scan(roots: &[String], p: &ScanProgress, sink: &mut dyn FnMut(&[u8])) -> 
             }
             Some(k) => {
                 let h = k.0 as usize;
-                let blobs = pool().install(|| walk_parallel(p, h as HKEY, &root, 0));
+                let blobs = pool().install(|| walk_parallel(p, h as HKEY, &root, 0, sec));
                 for blob in blobs {
                     sink(&blob);
                 }
@@ -406,7 +483,7 @@ pub fn read_subtree(root: &str, p: &ScanProgress) -> Vec<RegKeyRecord> {
         Some(k) => {
             let mut b = Bufs::new();
             let depth = root.matches('\\').count() as u32;
-            walk(p, k.0, root, depth, &mut b, &mut |r| out.push(r.clone()));
+            walk(p, k.0, root, depth, &mut b, None, &mut |r| out.push(r.clone()));
         }
     }
     out
@@ -439,5 +516,34 @@ mod tests {
             println!("  {} x {}", n, reason);
         }
         assert!(recs.len() > 10 && denied == 0);
+    }
+
+    /// What reading the keys' security descriptors costs: HKLM\SOFTWARE read without, then with
+    /// them, twice (the first pass also brings the hive into memory).
+    #[test]
+    #[ignore]
+    fn security_cost() {
+        let roots = vec![r"HKLM\SOFTWARE".to_string()];
+        for pass in 0..4 {
+            let with = pass % 2 == 1;
+            let p = ScanProgress::new();
+            let sec = KeySecurity::default();
+            let t = std::time::Instant::now();
+            let mut bytes = 0usize;
+            scan_with(&roots, &p, with.then_some(&sec), &mut |b| bytes += b.len());
+            let scan = t.elapsed();
+            let t = std::time::Instant::now();
+            let table = sec.table();
+            println!(
+                "registry timing: HKLM\\SOFTWARE {} descriptors: {} keys, {:.2} s, {} KB encoded, {} descriptors, {} names, {:.2} s to convert",
+                if with { "with" } else { "without" },
+                p.keys.load(AtomicOrdering::Relaxed),
+                scan.as_secs_f64(),
+                bytes / 1024,
+                table.entries.len(),
+                table.names.len(),
+                t.elapsed().as_secs_f64()
+            );
+        }
     }
 }

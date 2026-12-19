@@ -25,13 +25,17 @@ from a terminal.
 - **Snapshots** of the whole PC, compared later with another snapshot or with the current state.
   - Files: every file of every fixed drive (or the folders you choose), hidden and system files
     included, read by a parallel folder walk. As administrator the NTFS master file table is read
-    directly instead, which also gives the alternate data streams and the real creation dates.
-  - Registry: the whole registry, every key and value, each key once: HKCU (its classes
-    included), every hive of HKLM (SOFTWARE, SYSTEM, the driver database DRIVERS, HARDWARE, and the
-    boot configuration BCD00000000 as administrator) and the other profiles loaded in HKU (the
-    system account, the service accounts as administrator, other users signed in). SAM and
-    SECURITY, where password hashes and secrets are kept, are never read. HKCR and HKCC are views of
-    keys read there.
+    directly instead, which also gives the alternate data streams, the real creation dates and the
+    permissions of every file and folder (its owner and who may do what with it). As administrator
+    a snapshot also reads the EFI system partition, the hidden partition without a drive letter
+    where the PC finds the programs that start Windows (`\EFI\Microsoft\Boot\bootmgfw.efi`), which
+    bootkits change ("Read the EFI system partition", `--no-efi`).
+  - Registry: the whole registry, every key and value, each key once, with its permissions (owner
+    and who may do what): HKCU (its classes included), every hive of HKLM (SOFTWARE, SYSTEM, the
+    driver database DRIVERS, HARDWARE, and the boot configuration BCD00000000 as administrator) and
+    the other profiles loaded in HKU (the system account, the service accounts as administrator,
+    other users signed in). SAM and SECURITY, where password hashes and secrets are kept, are never
+    read. HKCR and HKCC are views of keys read there.
   - System: services with every detail (program, DLL loaded by svchost, start mode and delayed
     start, triggers, what Windows does when they fail and the program it then runs, dependencies,
     privileges, protection, permissions), drivers and the drivers actually loaded in the kernel,
@@ -95,7 +99,20 @@ from a terminal.
   table keeps the date a file really appeared (as administrator), and a program is flagged when it
   came on its own among older files of its folder. Installers and archives also set back the dates
   of the files they write, but write many at once: on a PC with a million files, 3,700 had their
-  dates set back and 1 was flagged. `check` also lists them for a snapshot of files only.
+  dates set back and 1 was flagged. `check` also lists them for a snapshot of files only. A
+  program, script or driver present in both snapshots whose creation date moved back, or got
+  further behind the day it appeared in its folder, is flagged too, with its dates before and
+  after (Windows Update replaces its own files by others with older dates: those are left out).
+- **Permissions** of files, folders (as administrator, with the master file table) and registry
+  keys: a comparison shows a "Permissions" change, readable ("Owner: Administrators · Full
+  control: SYSTEM, Administrators · Read and run: Users"), when what was set on the item itself
+  changed: its owner, whether it inherits from its parent, or its own entries. A change made on a
+  folder or key shows there, not again on everything that inherits it. Write, modify, full
+  control, change permissions or take ownership newly given to Everyone, Users, Authenticated
+  Users, Interactive, Guests or Anonymous is a point of interest on programs, scripts and drivers,
+  on folders of Windows and of installed programs, and on the registry keys that start programs or
+  set security (services, Run keys, Image File Execution Options, Winlogon, LSA...): any account
+  could then get administrator rights.
 - **Files hidden from Windows** (as administrator): a rootkit hides its files by filtering what
   Windows lists to programs, but the master file table, read straight from the disk, still has
   them. A snapshot compares the two in the folders of the Windows drive where malware settles
@@ -241,7 +258,10 @@ from a terminal.
   COM object or file type taken over, contents changed without changing the size and date, a known
   vulnerable driver, a program run from a temporary folder, a log cleared, a service installed
   that runs a script, Defender turned off or given an exclusion, a Remote Desktop logon, many
-  failed logons, a creation date set back, a name that hides its extension...
+  failed logons, a creation date set back, a name that hides its extension, a boot program added
+  or changed in the EFI system partition (Windows updates change `bootmgfw.efi` too: its digital
+  signature tells which), write access given to every user on a program, a folder of Windows or
+  of an installed program, or a sensitive registry key...
 - **Digital signatures** of new and modified executables, DLLs and drivers (embedded signatures
   and Windows catalogs, offline), with publisher, version, SHA-256 and the address a file was
   downloaded from.
@@ -287,6 +307,9 @@ DeltaScope-cli check-update
 DeltaScope-cli help
 ```
 
+`snap` and `record` read the EFI system partition as administrator, with the drives of the
+settings (not with `--root`); `--no-efi` leaves it out.
+
 `show` lists what a snapshot holds without comparing it: with only the file, a summary; with a
 folder or a registry key, what is in it. `--find` searches below it by name (`*` and `?` as
 wildcards), `--in-data` in the values' data too; `--sort size|modified|created`; `--limit` (1000 by
@@ -318,7 +341,12 @@ lists alternate data streams (hidden data attached to files, such as the "downlo
 It takes about 2 s for a million files, whether Windows has them in cache or not, and gives the
 exact size and date of files kept open or with several names (hard links), which a folder walk can
 see out of date. So comparing a snapshot taken as administrator with one taken without shows those
-files as changed: compare snapshots taken the same way.
+files as changed: compare snapshots taken the same way. Only the master file table gives the
+permissions of files (each one read once per volume, through the backup privilege of
+administrators): a comparison with a snapshot that does not have them compares no file permissions,
+and says so. The EFI system partition is read as administrator only; a comparison with a snapshot
+that did not read it leaves its files out, and says so. Registry permissions are read either way,
+for the keys the account can open.
 
 Some registry hives can only be read as administrator (the boot configuration, the profiles of the
 service accounts), and Windows loads HKLM\DRIVERS only when it needs it and the profile of a user
@@ -369,8 +397,14 @@ the commands typed in PowerShell and the Run box, the files opened recently and 
 plugged in, with their serial numbers. A snapshot taken with "System" unticked holds none of
 them.
 
-Snapshots are in format 5, the layout of format 4. The development versions that came before
-1.0.0, numbered 2.0 to 2.5, wrote formats 2 to 4: their snapshots are still read and compared.
+Snapshots are in format 6 since 1.5.0: it adds the NTFS security ID of every file and folder
+(master file table only), the number of each registry key's permissions, a section with the
+owners and access lists these refer to (once per volume and once for the registry, with the names
+of the accounts they give), and which root is the EFI system partition. DeltaScope 1.4 and older
+refuse format 6 snapshots; 1.5.0 reads every older format, whose snapshots have no permissions, so
+none are compared. Format 5 (1.0.0 to 1.4) has the layout of format 4. The development versions
+that came before 1.0.0, numbered 2.0 to 2.5, wrote formats 2 to 4: their snapshots are still read
+and compared.
 Format 4 (2.4 and 2.5) added how far each file's creation date was set back and when each
 registry key last changed, and a snapshot also keeps the facts of the programs its system items
 start or load, the programs run and the important events. Format 3 added the NTFS file IDs and

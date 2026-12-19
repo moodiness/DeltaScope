@@ -388,6 +388,111 @@ pub fn fixed_drives() -> Vec<String> {
         .collect()
 }
 
+/// The root of the EFI system partition ("\\?\Volume{…}\"), where the firmware finds the boot
+/// programs (\EFI\Microsoft\Boot\bootmgfw.efi): a FAT volume that usually has no drive letter.
+/// Found once, by its partition type (GPT type C12A7328-F81F-11D2-BA4B-00A0C93EC93B, or 0xEF on
+/// an MBR disk); when no volume tells its type, a FAT volume without a mount point that holds an
+/// \EFI folder. Reading its files needs administrator rights.
+pub fn efi_partition() -> Option<String> {
+    static ESP: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(find_efi_partition);
+    ESP.clone()
+}
+
+fn find_efi_partition() -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::{FindFirstVolumeW, FindNextVolumeW, FindVolumeClose};
+    let mut name = [0u16; 64];
+    let h = unsafe { FindFirstVolumeW(name.as_mut_ptr(), name.len() as u32) };
+    if h == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let (mut found, mut fallback) = (None, None);
+    loop {
+        // "\\?\Volume{…}\"
+        let volume = from_wide(&name);
+        match partition_is_efi(&volume) {
+            Some(true) => {
+                found = Some(volume);
+                break;
+            }
+            Some(false) => {}
+            None if fallback.is_none() && fat_efi_without_mount_point(&volume) => fallback = Some(volume),
+            None => {}
+        }
+        if unsafe { FindNextVolumeW(h, name.as_mut_ptr(), name.len() as u32) } == 0 {
+            break;
+        }
+    }
+    unsafe { FindVolumeClose(h) };
+    found.or(fallback)
+}
+
+/// Whether a volume ("\\?\Volume{…}\") is the EFI system partition, by its partition type; None
+/// when the volume does not tell (not a partition of a disk, or it cannot be opened).
+fn partition_is_efi(volume: &str) -> Option<bool> {
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+    use windows_sys::Win32::System::Ioctl::IOCTL_DISK_GET_PARTITION_INFO_EX;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    // The volume itself: its path without the last backslash. Asking its partition needs no access right.
+    let device = wide(volume.trim_end_matches('\\'));
+    let h = unsafe {
+        CreateFileW(device.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let h = Handle(h);
+    // PARTITION_INFORMATION_EX (144 bytes), aligned
+    let mut info = [0u64; 18];
+    let mut got = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h.0,
+            IOCTL_DISK_GET_PARTITION_INFO_EX,
+            std::ptr::null(),
+            0,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of_val(&info) as u32,
+            &mut got,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || (got as usize) < 48 {
+        return None;
+    }
+    let b: Vec<u8> = info.iter().flat_map(|w| w.to_le_bytes()).collect();
+    partition_type_is_efi(&b)
+}
+
+/// C12A7328-F81F-11D2-BA4B-00A0C93EC93B, the GPT type of the EFI system partition, as stored (the
+/// first three parts little-endian).
+const EFI_TYPE: [u8; 16] = [0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B];
+
+/// Whether a PARTITION_INFORMATION_EX is of the EFI system partition: the style (0 MBR, 1 GPT) at
+/// 0; the MBR type byte, or the GPT type GUID, at 32. None for other styles (RAW).
+fn partition_type_is_efi(b: &[u8]) -> Option<bool> {
+    match u32::from_le_bytes(b.get(..4)?.try_into().ok()?) {
+        0 => Some(*b.get(32)? == 0xEF),
+        1 => Some(b.get(32..48)? == EFI_TYPE),
+        _ => None,
+    }
+}
+
+/// A FAT volume without a drive letter or mount point that holds an \EFI folder.
+fn fat_efi_without_mount_point(volume: &str) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNamesForVolumeNameW};
+    let w = wide(volume);
+    let mut paths = [0u16; 512];
+    let mut n = 0u32;
+    if unsafe { GetVolumePathNamesForVolumeNameW(w.as_ptr(), paths.as_mut_ptr(), paths.len() as u32, &mut n) } == 0 || paths[0] != 0 {
+        return false;
+    }
+    let mut fs = [0u16; 32];
+    let ok = unsafe {
+        GetVolumeInformationW(w.as_ptr(), std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), fs.as_mut_ptr(), fs.len() as u32)
+    };
+    ok != 0 && from_wide(&fs).to_ascii_uppercase().starts_with("FAT") && std::path::Path::new(&format!("{}EFI", volume)).is_dir()
+}
+
 pub fn computer_name() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "?".into())
 }

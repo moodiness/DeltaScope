@@ -462,7 +462,7 @@ fn read_state(path: &str, scope: Scope, p: &ScanProgress) -> Result<State, u32> 
             let mut values: Vec<RegValue> =
                 key.values().into_iter().map(|(name, t, data)| RegValue::from_data(name, t, &data)).collect();
             values.sort_by(|a, b| path_cmp(&a.name, &b.name));
-            Ok(State::Node(RegKeyRecord { path: path.to_string(), denied: false, values, mtime: 0 }, key.subkeys()))
+            Ok(State::Node(RegKeyRecord { path: path.to_string(), denied: false, values, mtime: 0, sec: 0 }, key.subkeys()))
         }
     }
 }

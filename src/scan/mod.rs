@@ -27,7 +27,7 @@ use std::fs;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use crate::model::{is_under, path_cmp, ScanProgress, SnapshotHeader, SysItem};
+use crate::model::{is_under, path_cmp, volume_root_len, ScanProgress, SecurityTable, SnapshotHeader, SysItem};
 use crate::rules;
 use crate::snapshot::{self, SectionWriter};
 use crate::win;
@@ -115,13 +115,22 @@ pub fn safe_file_name(s: &str) -> String {
     }
 }
 
-/// Absolute paths, drive roots as "C:\", others without a trailing backslash; sorted,
-/// without duplicates and without roots nested in other roots.
+/// Absolute paths, drive roots as "C:\" and volume roots as "\\?\Volume{…}\", others without a
+/// trailing backslash; sorted, without duplicates and without roots nested in other roots.
 pub fn normalize_file_roots(roots: &[String]) -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
     for r in roots {
         let mut s = win::expand_env(r.trim().trim_matches('"'));
         if s.is_empty() {
+            continue;
+        }
+        // A volume without a drive letter: its root keeps the backslash that makes it a folder
+        if let Some(n) = volume_root_len(&s) {
+            let rest = s[n.min(s.len())..].trim_end_matches('\\');
+            let mut root = s[..n - 1].to_string();
+            root.push('\\');
+            root.push_str(rest);
+            v.push(root);
             continue;
         }
         if s.len() == 2 && s.as_bytes()[1] == b':' {
@@ -181,7 +190,7 @@ pub fn take_snapshot(o: &ScanOptions, p: &ScanProgress) -> Result<String, String
     if let Some(dir) = std::path::Path::new(&final_path).parent() {
         let _ = fs::create_dir_all(dir);
     }
-    let parts: [String; 5] = [0, 1, 2, 3, 4].map(|i| format!("{}.part{}", final_path, i));
+    let parts: [String; 6] = [0, 1, 2, 3, 4, 5].map(|i| format!("{}.part{}", final_path, i));
     let file_roots = normalize_file_roots(&o.file_roots);
     let reg_roots: Vec<String> = if o.registry {
         let r: Vec<String> = if o.reg_roots.is_empty() {
@@ -206,6 +215,7 @@ pub fn take_snapshot(o: &ScanOptions, p: &ScanProgress) -> Result<String, String
         count_b: u64,
         method: String,
         journals: Vec<crate::model::VolumeJournal>,
+        security: Vec<SecurityTable>,
     }
     let fail = |e: std::io::Error, p: &ScanProgress| -> String {
         p.cancel.store(true, Ordering::Relaxed);
@@ -255,7 +265,14 @@ pub fn take_snapshot(o: &ScanOptions, p: &ScanProgress) -> Result<String, String
                 wj.journal(j).map_err(|e| fail(e, p))?;
             }
             wj.finish().map_err(|e| fail(e, p))?;
-            Ok(Part { warnings: out.warnings, count_a: files, count_b: dirs, method: out.method, journals: out.journals })
+            Ok(Part {
+                warnings: out.warnings,
+                count_a: files,
+                count_b: dirs,
+                method: out.method,
+                journals: out.journals,
+                security: out.security,
+            })
         });
         // Registry
         let hr = s.spawn(|| -> Result<Part, String> {
@@ -264,14 +281,17 @@ pub fn take_snapshot(o: &ScanOptions, p: &ScanProgress) -> Result<String, String
             let mut w = SectionWriter::create(&parts[1]).map_err(|e| fail(e, p))?;
             let mut err: Option<std::io::Error> = None;
             let mut warnings = Vec::new();
+            let mut security = Vec::new();
             if !reg_roots.is_empty() {
-                warnings = registry::scan(&reg_roots, p, &mut |b| {
+                let (w2, table) = registry::scan(&reg_roots, p, &mut |b| {
                     if err.is_none() {
                         if let Err(e) = w.blob(b) {
                             err = Some(e);
                         }
                     }
                 });
+                warnings = w2;
+                security.push(table);
             }
             p.registry_done.store(true, Ordering::Relaxed);
             if let Some(e) = err {
@@ -284,6 +304,7 @@ pub fn take_snapshot(o: &ScanOptions, p: &ScanProgress) -> Result<String, String
                 count_b: p.values.load(Ordering::Relaxed),
                 method: String::new(),
                 journals: Vec::new(),
+                security,
             })
         });
         // System items
@@ -308,7 +329,14 @@ pub fn take_snapshot(o: &ScanOptions, p: &ScanProgress) -> Result<String, String
             }
             wp.finish().map_err(|e| fail(e, p))?;
             p.system_done.store(true, Ordering::Relaxed);
-            Ok(Part { warnings: Vec::new(), count_a: items.len() as u64, count_b: 0, method: String::new(), journals: Vec::new() })
+            Ok(Part {
+                warnings: Vec::new(),
+                count_a: items.len() as u64,
+                count_b: 0,
+                method: String::new(),
+                journals: Vec::new(),
+                security: Vec::new(),
+            })
         });
         let rf = hf.join().unwrap_or_else(|_| Err("The file scan stopped unexpectedly".into()));
         let rr = hr.join().unwrap_or_else(|_| Err("The registry scan stopped unexpectedly".into()));
@@ -347,6 +375,18 @@ pub fn take_snapshot(o: &ScanOptions, p: &ScanProgress) -> Result<String, String
     }
 
     p.set_phase("Saving…");
+    let written = (|| {
+        let mut w = SectionWriter::create(&parts[5])?;
+        for t in rf.security.iter().chain(&rr.security) {
+            w.security(t)?;
+        }
+        w.finish()
+    })();
+    if let Err(e) = written {
+        cleanup(&parts);
+        forget_shadows();
+        return Err(format!("Cannot write the snapshot: {}", e));
+    }
     let mut warnings = rf.warnings;
     warnings.extend(rr.warnings);
     warnings.extend(rs.warnings);
@@ -368,6 +408,7 @@ pub fn take_snapshot(o: &ScanOptions, p: &ScanProgress) -> Result<String, String
         has_files: !file_roots.is_empty(),
         has_registry: !reg_roots.is_empty(),
         has_system: o.system,
+        efi_root: win::efi_partition().filter(|e| file_roots.iter().any(|r| crate::model::name_eq(r, e))).unwrap_or_default(),
         file_roots,
         reg_roots,
         file_count: rf.count_a,
@@ -427,6 +468,17 @@ mod tests {
     fn roots() {
         let r = normalize_file_roots(&["c:".into(), r"C:\Windows\".into(), r"D:\Data\".into()]);
         assert_eq!(r, vec![r"C:\".to_string(), r"D:\Data".to_string()]);
+        // Volumes without a drive letter, as their root or a folder of theirs
+        let efi = r"\\?\Volume{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}\";
+        let r = normalize_file_roots(&[
+            efi[..efi.len() - 1].to_string(),
+            format!(r"{}EFI\Microsoft\", efi),
+            r"\\?\Volume{0a1b}\Data\\".into(),
+            r"D:\".into(),
+        ]);
+        // A backslash sorts before any other character
+        assert_eq!(r, vec![r"\\?\Volume{0a1b}\Data".to_string(), efi.to_string(), r"D:\".to_string()]);
+        assert_eq!(normalize_file_roots(&[format!(r"{}EFI", efi)]), vec![format!(r"{}EFI", efi)]);
         assert_eq!(safe_file_name("a/b:c?"), "a_b_c_");
     }
 }

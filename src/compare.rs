@@ -10,11 +10,12 @@ use std::time::Instant;
 use rayon::prelude::*;
 
 use crate::model::{
-    is_under, path_cmp, path_combine, path_file_name, path_parent, Change, ChangeKind, CompareResult, DirRecord, FileEntry,
-    JournalWrite, JournalWrites, PropDiff, RegKeyRecord, RegValue, ScanProgress, SnapshotHeader, SysItem, HIDDEN_FROM_ADMINS,
-    SEP, UNREADABLE, VISIBLE_UNELEVATED,
+    is_under, name_eq, path_cmp, path_combine, path_file_name, path_parent, Change, ChangeKind, CompareResult, DirRecord, FileEntry,
+    JournalWrite, JournalWrites, PropDiff, RegKeyRecord, RegValue, ScanProgress, SecurityTable, SnapshotHeader, SysItem,
+    EFI_LABEL, HIDDEN_FROM_ADMINS, REGISTRY_SECURITY, SEP, UNREADABLE, VISIBLE_UNELEVATED,
 };
 use crate::contents::Listed;
+use crate::perms::{self, Kind};
 use crate::programs::{Recorded, Source};
 use crate::rules;
 use crate::signature::{self, SigInfo};
@@ -115,13 +116,23 @@ pub fn run(path_a: &str, path_b: &str, p: &ScanProgress, check_signatures: bool)
     let mut res = CompareResult { a: ra.header.clone(), b: rb.header.clone(), ..Default::default() };
     header_warnings(&res.a, &res.b, &mut res.warnings);
     let mut n = 0u64;
+    let perms = Perms::new(ra.security().unwrap_or_default(), rb.security().unwrap_or_default());
 
     if res.a.has_files && res.b.has_files {
         let roots = common_roots(&res.a.file_roots, &res.b.file_roots);
-        if roots.len() < res.a.file_roots.len().max(res.b.file_roots.len()) {
+        // The EFI system partition, read by one of the two snapshots only, is left out on its own
+        let efi_once = [&res.a, &res.b].iter().any(|h| !h.efi_root.is_empty() && !in_roots(&h.efi_root, &roots));
+        let others = |h: &SnapshotHeader| h.file_roots.iter().filter(|r| !name_eq(r, &h.efi_root)).count();
+        if efi_once {
+            res.warnings.push(format!(
+                "Only one of the two snapshots read the {} (DeltaScope 1.5.0 or later, as administrator): its files are not compared.",
+                EFI_LABEL
+            ));
+        }
+        if roots.iter().filter(|r| ![&res.a, &res.b].iter().any(|h| name_eq(r, &h.efi_root))).count() < others(&res.a).max(others(&res.b)) {
             res.warnings.push(format!(
                 "The scanned folders differ: only the folders present in both snapshots are compared ({}).",
-                if roots.is_empty() { "none".to_string() } else { roots.join(", ") }
+                if roots.is_empty() { "none".to_string() } else { roots.iter().map(|r| res.a.root_label(r)).collect::<Vec<_>>().join(", ") }
             ));
         }
         let streams = res.a.file_method == res.b.file_method;
@@ -132,21 +143,35 @@ pub fn run(path_a: &str, path_b: &str, p: &ScanProgress, check_signatures: bool)
                 res.a.file_method, res.b.file_method
             ));
         }
+        if perms.a.has_files() != perms.b.has_files() {
+            res.warnings.push(
+                "The permissions of files are recorded by DeltaScope 1.5.0 or later, as administrator, reading the NTFS master file table: only one of the two snapshots has them, so they are not compared."
+                    .into(),
+            );
+        }
         p.set_phase("Comparing files…");
         let quiet = Quiet::new(&res.a, rb.journal_writes().unwrap_or_default(), &mut res.warnings);
         let mut ia = ra.dirs().map_err(|e| e.to_string())?;
         let mut ib = rb.dirs().map_err(|e| e.to_string())?;
+        let start = res.changes.len();
         diff_files(
             &mut (&mut ia).filter(|d| in_roots(&d.path, &roots)),
             &mut (&mut ib).filter(|d| in_roots(&d.path, &roots)),
-            streams,
-            Some(&quiet),
+            FileDiff { same_method: streams, quiet: Some(&quiet), perms: Some(&perms) },
             &mut res.changes,
             p,
             &mut n,
         )?;
         for e in [ia.error.take(), ib.error.take()].into_iter().flatten() {
             res.warnings.push(format!("A snapshot file is damaged, the file comparison is incomplete: {}", e));
+        }
+        let efi: Vec<&str> = [&res.a.efi_root, &res.b.efi_root].into_iter().filter(|r| !r.is_empty()).map(|r| r.as_str()).collect();
+        if !efi.is_empty() {
+            for c in &mut res.changes[start..] {
+                if efi.iter().any(|r| is_under(&c.path, r)) {
+                    efi_change(c);
+                }
+            }
         }
     } else if res.a.has_files != res.b.has_files {
         res.warnings.push("Files were scanned in only one of the two snapshots: they are not compared.".into());
@@ -163,12 +188,19 @@ pub fn run(path_a: &str, path_b: &str, p: &ScanProgress, check_signatures: bool)
                 only.join(", ")
             ));
         }
+        if perms.a.has_registry() != perms.b.has_registry() {
+            res.warnings.push(
+                "The permissions of registry keys are recorded since DeltaScope 1.5.0: only one of the two snapshots has them, so they are not compared."
+                    .into(),
+            );
+        }
         p.set_phase("Comparing the registry…");
         let mut ia = ra.keys().map_err(|e| e.to_string())?;
         let mut ib = rb.keys().map_err(|e| e.to_string())?;
-        diff_registry(
+        diff_registry_with(
             &mut (&mut ia).filter(|k| in_roots(&k.path, &roots)),
             &mut (&mut ib).filter(|k| in_roots(&k.path, &roots)),
+            Some(&perms),
             &mut res.changes,
             p,
             &mut n,
@@ -310,13 +342,177 @@ pub fn run(path_a: &str, path_b: &str, p: &ScanProgress, check_signatures: bool)
 // Files
 // ---------------------------------------------------------------------------------------------
 
+/// Why a change in the EFI system partition deserves a look.
+const EFI_REASON: &str = "Boot program added or changed in the EFI system partition: it runs before Windows starts, which is where bootkits hide. Windows updates also change bootmgfw.efi and the other boot files: their digital signature tells which";
+
+/// A change in the EFI system partition: named so, and a point of interest for its boot programs
+/// (.efi files, or a folder holding some).
+fn efi_change(c: &mut Change) {
+    c.info.push(("Volume".into(), EFI_LABEL.into()));
+    let boot = |p: &str| crate::model::path_extension(p).eq_ignore_ascii_case(".efi");
+    if c.kind != ChangeKind::Deleted && (boot(&c.path) || c.is_dir && c.executables.iter().any(|e| boot(e))) {
+        c.add_reason(EFI_REASON);
+    }
+}
+
+/// A point of interest the comparison itself found, that noise rules never hide: write access
+/// opened to every user, a boot program of the EFI system partition.
+fn never_noise(c: &Change) -> bool {
+    c.sensitive && (c.reason.contains(EVERY_USER_REASON) || c.reason.contains(EFI_REASON))
+}
+
+/// How the reasons about write access opened to every user end.
+const EVERY_USER_REASON: &str = "(a way to get administrator rights)";
+
+/// What a comparison of files knows besides the two lists of folders.
+#[derive(Clone, Copy, Default)]
+pub struct FileDiff<'a> {
+    /// The two snapshots read files the same way: their alternate data streams, and how far
+    /// creation dates were set back, can be compared.
+    pub same_method: bool,
+    /// Finds the files that changed while their size and date stayed the same (None: not looked for).
+    pub quiet: Option<&'a Quiet>,
+    /// The owners and access lists both snapshots recorded (None: permissions are not compared).
+    pub perms: Option<&'a Perms>,
+}
+
+/// The owners and access lists one snapshot recorded: by volume ("C:") or for the registry, then
+/// by number; and the names of the accounts they give by SID (upper case).
+#[derive(Default)]
+struct Descriptors {
+    tables: Vec<(String, HashMap<u32, String>)>,
+    names: HashMap<String, String>,
+}
+
+impl Descriptors {
+    fn new(tables: Vec<SecurityTable>) -> Descriptors {
+        let mut d = Descriptors::default();
+        for t in tables {
+            d.names.extend(t.names.into_iter().map(|(sid, name)| (sid.to_ascii_uppercase(), name)));
+            match d.tables.iter_mut().find(|(s, _)| s.eq_ignore_ascii_case(&t.scope)) {
+                Some((_, m)) => m.extend(t.entries),
+                None => d.tables.push((t.scope, t.entries.into_iter().collect())),
+            }
+        }
+        d
+    }
+
+    fn get(&self, scope: &str, id: u32) -> Option<&str> {
+        if id == 0 {
+            return None;
+        }
+        self.tables.iter().find(|(s, _)| s.eq_ignore_ascii_case(scope))?.1.get(&id).map(|s| s.as_str())
+    }
+
+    fn has_files(&self) -> bool {
+        self.tables.iter().any(|(s, _)| s != REGISTRY_SECURITY)
+    }
+
+    fn has_registry(&self) -> bool {
+        self.tables.iter().any(|(s, _)| s == REGISTRY_SECURITY)
+    }
+}
+
+/// The owners and access lists both snapshots recorded (since 1.5.0), to compare permissions.
+#[derive(Default)]
+pub struct Perms {
+    a: Descriptors,
+    b: Descriptors,
+}
+
+/// A change of permissions: the property, a summary of what changed, and the groups of every
+/// user newly allowed to write (see `perms::newly_writable`).
+pub struct PermChange {
+    pub prop: PropDiff,
+    pub summary: String,
+    pub opened: Vec<&'static str>,
+}
+
+impl Perms {
+    pub fn new(a: Vec<SecurityTable>, b: Vec<SecurityTable>) -> Perms {
+        Perms { a: Descriptors::new(a), b: Descriptors::new(b) }
+    }
+
+    /// The change of permissions between descriptor `id_a` of `scope_a` in the first snapshot and
+    /// `id_b` of `scope_b` in the second, when both are known and differ in what was set on the
+    /// item itself (see `perms::differs`).
+    pub fn diff(&self, scope_a: &str, id_a: u32, scope_b: &str, id_b: u32, kind: Kind) -> Option<PermChange> {
+        let (a, b) = (self.a.get(scope_a, id_a)?, self.b.get(scope_b, id_b)?);
+        if a == b || !perms::differs(a, b, kind) {
+            return None;
+        }
+        Some(PermChange {
+            prop: PropDiff {
+                name: PERMISSIONS.into(),
+                before: perms::readable(a, kind, &self.a.names),
+                after: perms::readable(b, kind, &self.b.names),
+            },
+            summary: perms::change_summary(a, b, kind, &self.a.names, &self.b.names),
+            opened: perms::newly_writable(a, b, kind),
+        })
+    }
+
+    /// The change of permissions of a file or folder that stayed on its volume. NTFS gives each
+    /// descriptor of a volume its own security ID for good: the same ID is the same descriptor.
+    fn file(&self, path_a: &str, sec_a: u32, path_b: &str, sec_b: u32) -> Option<PermChange> {
+        if sec_a == sec_b {
+            return None;
+        }
+        let (va, vb) = (file_volume(path_a)?, file_volume(path_b)?);
+        if !va.eq_ignore_ascii_case(vb) {
+            return None;
+        }
+        self.diff(va, sec_a, vb, sec_b, Kind::File)
+    }
+}
+
+/// The name of the property of a change of permissions.
+pub const PERMISSIONS: &str = "Permissions";
+
+/// The volume whose security IDs a file's are ("C:"): drive letters only.
+fn file_volume(path: &str) -> Option<&str> {
+    let v = path.get(..2)?;
+    (v.as_bytes()[0].is_ascii_alphabetic() && v.as_bytes()[1] == b':').then_some(v)
+}
+
+/// Adds a change of permissions to a change of a file or folder: the property, the summary, and
+/// the point of interest when every user may now change a program, script or driver, or write in
+/// a folder of Windows or of an installed program.
+fn add_permissions(c: &mut Change, pc: PermChange, summary: &mut Vec<String>) {
+    summary.push(pc.summary);
+    c.props.push(pc.prop);
+    if let Some(r) = file_permissions_reason(&c.path, c.is_dir, &pc.opened) {
+        c.add_reason(&r);
+    }
+}
+
+/// Why write access newly granted to every user on a file or folder deserves a look.
+fn file_permissions_reason(path: &str, is_dir: bool, opened: &[&str]) -> Option<String> {
+    if opened.is_empty() {
+        return None;
+    }
+    let who = opened.join(", ");
+    if is_dir && perms::in_system_or_programs(path) {
+        Some(format!(
+            "{} can now add or change files in this folder of Windows or of an installed program: a program or DLL put there runs with the rights of whoever starts it {}",
+            who, EVERY_USER_REASON
+        ))
+    } else if !is_dir && rules::is_executable(path) {
+        Some(format!(
+            "{} can now change this program or script, which then runs with the rights of whoever starts it {}",
+            who, EVERY_USER_REASON
+        ))
+    } else {
+        None
+    }
+}
+
 /// Merges two sorted streams of folder records, then recognizes the folders and files that were
 /// renamed or moved (see `Moves`).
 pub fn diff_files(
     ia: &mut dyn Iterator<Item = DirRecord>,
     ib: &mut dyn Iterator<Item = DirRecord>,
-    streams: bool,
-    quiet: Option<&Quiet>,
+    how: FileDiff,
     out: &mut Vec<Change>,
     p: &ScanProgress,
     n: &mut u64,
@@ -342,8 +538,8 @@ pub fn diff_files(
                     if a.denied || b.denied {
                         suppress = Some(a.path.clone());
                     } else {
-                        diff_dir_meta(&a, &b, out);
-                        diff_dir_files(&a, &b, streams, quiet, out);
+                        diff_dir_meta_with(&a, &b, how.perms, out);
+                        diff_dir_files(&a, &b, how, out);
                     }
                 }
                 da = ia.next();
@@ -365,7 +561,7 @@ pub fn diff_files(
             }
         }
     }
-    moves.resolve(out, start, streams, p, n)
+    moves.resolve(out, start, how, p, n)
 }
 
 /// Attribute changes that matter for a folder: read-only, hidden, system.
@@ -382,6 +578,7 @@ struct Group {
     ctime: u64,
     mtime: u64,
     id: u64,
+    sec: u32,
     /// Order-independent hash of the contents (relative paths, sizes, dates).
     sig: u64,
     /// The folder records, kept when the folder has a file ID; None once too many were kept.
@@ -421,6 +618,7 @@ impl Moves {
                 ctime: d.ctime,
                 mtime: d.mtime,
                 id: d.id,
+                sec: d.sec,
                 sig: 0,
                 records: (d.id != 0).then(Vec::new),
                 kept: 0,
@@ -460,24 +658,17 @@ impl Moves {
     /// Replaces each deleted + added pair that is one folder or file renamed or moved with a
     /// single change, followed by the changes inside a folder whose contents changed too. Only the
     /// changes from `start` on are considered.
-    pub fn resolve(
-        self,
-        out: &mut Vec<Change>,
-        start: usize,
-        streams: bool,
-        p: &ScanProgress,
-        n: &mut u64,
-    ) -> Result<(), String> {
+    pub fn resolve(self, out: &mut Vec<Change>, start: usize, how: FileDiff, p: &ScanProgress, n: &mut u64) -> Result<(), String> {
         let Moves { mut added, mut deleted, .. } = self;
         // Index of a change -> what replaces it (nothing: it is removed)
         let mut replace: HashMap<usize, Vec<Change>> = HashMap::new();
         for (d, a) in pair_groups(&deleted, &added, out) {
-            let changes = moved_folder(&mut deleted[d], &mut added[a], out, streams, p, n)?;
+            let changes = moved_folder(&mut deleted[d], &mut added[a], out, how, p, n)?;
             replace.insert(deleted[d].change, Vec::new());
             replace.insert(added[a].change, changes);
         }
         for (d, a) in pair_files(out, start, &replace) {
-            let c = moved_file(&out[d], &out[a]);
+            let c = moved_file(&out[d], &out[a], how.perms);
             replace.insert(d, Vec::new());
             replace.insert(a, vec![c]);
         }
@@ -655,21 +846,14 @@ fn location_props(c: &mut Change, old: &str, new: &str) -> String {
     }
 }
 
-/// A folder's own attributes, times and ID, as a `FileEntry`.
-fn dir_entry(name: &str, attr: u32, ctime: u64, mtime: u64, id: u64) -> FileEntry {
-    FileEntry { name: path_file_name(name).to_string(), attr, ctime, mtime, id, ..Default::default() }
+/// A folder's own attributes, times, ID and security ID, as a `FileEntry`.
+fn dir_entry(name: &str, attr: u32, ctime: u64, mtime: u64, id: u64, sec: u32) -> FileEntry {
+    FileEntry { name: path_file_name(name).to_string(), attr, ctime, mtime, id, sec, ..Default::default() }
 }
 
 /// The change of a folder renamed or moved, followed by the changes inside it when its contents
 /// changed too.
-fn moved_folder(
-    gd: &mut Group,
-    ga: &mut Group,
-    out: &[Change],
-    streams: bool,
-    p: &ScanProgress,
-    n: &mut u64,
-) -> Result<Vec<Change>, String> {
+fn moved_folder(gd: &mut Group, ga: &mut Group, out: &[Change], how: FileDiff, p: &ScanProgress, n: &mut u64) -> Result<Vec<Change>, String> {
     let (old, new) = (&out[gd.change], &out[ga.change]);
     let mut c = Change::new("files", ChangeKind::Modified, new.path.clone());
     c.is_dir = true;
@@ -684,8 +868,11 @@ fn moved_folder(
         summary.push(format!("{} → {}", before, after));
         c.props.push(PropDiff { name: "Attributes".into(), before, after });
     }
-    c.old_file = Some(dir_entry(&old.path, gd.attr, gd.ctime, gd.mtime, gd.id));
-    c.new_file = Some(dir_entry(&new.path, ga.attr, ga.ctime, ga.mtime, ga.id));
+    if let Some(pc) = how.perms.and_then(|x| x.file(&old.path, gd.sec, &new.path, ga.sec)) {
+        add_permissions(&mut c, pc, &mut summary);
+    }
+    c.old_file = Some(dir_entry(&old.path, gd.attr, gd.ctime, gd.mtime, gd.id, gd.sec));
+    c.new_file = Some(dir_entry(&new.path, ga.attr, ga.ctime, ga.mtime, ga.id, ga.sec));
     summary.push(if c.file_count + c.dir_count == 0 {
         "empty".to_string()
     } else {
@@ -710,11 +897,15 @@ fn moved_folder(
                         d
                     })
                     .collect();
-                // The folder's own attributes are in this change already
+                // The folder's own attributes and permissions are in this change already
                 for r in [before.first_mut(), after.first_mut()].into_iter().flatten() {
                     r.attr = 0;
+                    r.sec = 0;
                 }
-                diff_files(&mut before.into_iter(), &mut after.into_iter(), streams, None, &mut inner, p, n)?;
+                // Security IDs are those of a volume: compared when the folder stayed on its own
+                let same_volume = file_volume(&old.path).zip(file_volume(&new.path)).is_some_and(|(x, y)| x.eq_ignore_ascii_case(y));
+                let inner_how = FileDiff { quiet: None, perms: how.perms.filter(|_| same_volume), ..how };
+                diff_files(&mut before.into_iter(), &mut after.into_iter(), inner_how, &mut inner, p, n)?;
                 if !inner.is_empty() {
                     summary.push(format!("{} inside", text::plural(inner.len() as u64, "change")));
                 }
@@ -730,7 +921,7 @@ fn moved_folder(
 }
 
 /// The change of a file renamed or moved, from its deleted and added changes.
-fn moved_file(del: &Change, add: &Change) -> Change {
+fn moved_file(del: &Change, add: &Change, perms: Option<&Perms>) -> Change {
     let mut c = Change::new("files", ChangeKind::Modified, add.path.clone());
     c.old_path = del.path.clone();
     let mut summary = vec![location_props(&mut c, &del.path, &add.path)];
@@ -746,6 +937,9 @@ fn moved_file(del: &Change, add: &Change) -> Change {
             c.props.push(PropDiff { name: "Attributes".into(), before: text::attr(a.attr), after: text::attr(b.attr) });
         }
         summary.extend(c.props[first..].iter().map(|x| format!("{} → {}", x.before, x.after)));
+        if let Some(pc) = perms.and_then(|x| x.file(&del.path, a.sec, &add.path, b.sec)) {
+            add_permissions(&mut c, pc, &mut summary);
+        }
     }
     c.summary = summary.join("  ·  ");
     c.old_file = del.old_file.clone();
@@ -756,16 +950,30 @@ fn moved_file(del: &Change, add: &Change) -> Change {
 
 /// A folder present on both sides whose own attributes changed (read-only, hidden, system).
 pub(crate) fn diff_dir_meta(a: &DirRecord, b: &DirRecord, out: &mut Vec<Change>) {
-    if a.attr == 0 || b.attr == 0 || (a.attr ^ b.attr) & DIR_ATTR_MASK == 0 {
+    diff_dir_meta_with(a, b, None, out)
+}
+
+/// `diff_dir_meta`, and the folder's own permissions when `perms` is given.
+fn diff_dir_meta_with(a: &DirRecord, b: &DirRecord, perms: Option<&Perms>, out: &mut Vec<Change>) {
+    let attr = a.attr != 0 && b.attr != 0 && (a.attr ^ b.attr) & DIR_ATTR_MASK != 0;
+    let pc = perms.and_then(|x| x.file(&a.path, a.sec, &b.path, b.sec));
+    if !attr && pc.is_none() {
         return;
     }
     let mut c = Change::new("files", ChangeKind::Modified, b.path.clone());
     c.is_dir = true;
-    let (before, after) = (text::attr(a.attr), text::attr(b.attr));
-    c.summary = format!("Folder attributes: {} → {}", before, after);
-    c.props.push(PropDiff { name: "Attributes".into(), before, after });
-    c.old_file = Some(dir_entry(&a.path, a.attr, a.ctime, a.mtime, a.id));
-    c.new_file = Some(dir_entry(&b.path, b.attr, b.ctime, b.mtime, b.id));
+    let mut summary = Vec::new();
+    if attr {
+        let (before, after) = (text::attr(a.attr), text::attr(b.attr));
+        summary.push(format!("Folder attributes: {} → {}", before, after));
+        c.props.push(PropDiff { name: "Attributes".into(), before, after });
+    }
+    if let Some(pc) = pc {
+        add_permissions(&mut c, pc, &mut summary);
+    }
+    c.summary = summary.join("  ·  ");
+    c.old_file = Some(dir_entry(&a.path, a.attr, a.ctime, a.mtime, a.id, a.sec));
+    c.new_file = Some(dir_entry(&b.path, b.attr, b.ctime, b.mtime, b.id, b.sec));
     out.push(c);
 }
 
@@ -858,7 +1066,8 @@ impl Quiet {
 }
 
 /// Compares the files of one folder present in both snapshots.
-pub fn diff_dir_files(da: &DirRecord, db: &DirRecord, streams: bool, quiet: Option<&Quiet>, out: &mut Vec<Change>) {
+pub fn diff_dir_files(da: &DirRecord, db: &DirRecord, how: FileDiff, out: &mut Vec<Change>) {
+    let (streams, quiet) = (how.same_method, how.quiet);
     let writes = quiet.and_then(|q| q.volume(&db.path));
     let (fa, fb) = (&da.files, &db.files);
     let (mut i, mut j) = (0, 0);
@@ -875,7 +1084,9 @@ pub fn diff_dir_files(da: &DirRecord, db: &DirRecord, streams: bool, quiet: Opti
                 let (a, b) = (&fa[i], &fb[j]);
                 let attr = (a.attr ^ b.attr) & ATTR_MASK != 0;
                 let st = streams && a.streams != b.streams;
-                if a.size != b.size || a.mtime != b.mtime || attr || st {
+                let set_back = crate::suspicious::set_back(a, b, streams);
+                let pc = how.perms.and_then(|x| x.file(&da.path, a.sec, &db.path, b.sec));
+                if a.size != b.size || a.mtime != b.mtime || attr || st || set_back.is_some() || pc.is_some() {
                     let mut ch = Change::new("files", ChangeKind::Modified, path_combine(&db.path, &b.name));
                     if a.size != b.size {
                         ch.props.push(PropDiff { name: "Size".into(), before: text::size(a.size), after: text::size(b.size) });
@@ -897,7 +1108,30 @@ pub fn diff_dir_files(da: &DirRecord, db: &DirRecord, streams: bool, quiet: Opti
                             after: streams_text(b),
                         });
                     }
-                    ch.summary = ch.props.iter().map(|x| format!("{} → {}", x.before, x.after)).collect::<Vec<_>>().join("  ·  ");
+                    // Its creation date moved back while it stayed in place
+                    if let Some(by) = set_back {
+                        if a.ctime != b.ctime {
+                            ch.props.push(PropDiff { name: "Created".into(), before: text::filetime(a.ctime), after: text::filetime(b.ctime) });
+                        }
+                        if b.backdated != a.backdated && streams {
+                            ch.props.push(PropDiff {
+                                name: "Creation date set back by".into(),
+                                before: crate::suspicious::span(a.backdated as u64),
+                                after: crate::suspicious::span(b.backdated as u64),
+                            });
+                        }
+                        if let Some(t) = crate::suspicious::named_time(b) {
+                            ch.info.push(("Appeared in its folder".into(), text::filetime(t)));
+                        }
+                        if let Some(r) = crate::suspicious::forged_dates(&db.path, a, b, by) {
+                            ch.add_reason(&r.text);
+                        }
+                    }
+                    let mut summary: Vec<String> = ch.props.iter().map(|x| format!("{} → {}", x.before, x.after)).collect();
+                    if let Some(pc) = pc {
+                        add_permissions(&mut ch, pc, &mut summary);
+                    }
+                    ch.summary = summary.join("  ·  ");
                     ch.old_file = Some(a.clone());
                     ch.new_file = Some(b.clone());
                     out.push(ch);
@@ -950,6 +1184,18 @@ pub fn diff_registry(
     p: &ScanProgress,
     n: &mut u64,
 ) -> Result<(), String> {
+    diff_registry_with(ia, ib, None, out, p, n)
+}
+
+/// `diff_registry`, and the keys' permissions when `perms` is given.
+fn diff_registry_with(
+    ia: &mut dyn Iterator<Item = RegKeyRecord>,
+    ib: &mut dyn Iterator<Item = RegKeyRecord>,
+    perms: Option<&Perms>,
+    out: &mut Vec<Change>,
+    p: &ScanProgress,
+    n: &mut u64,
+) -> Result<(), String> {
     let (mut ka, mut kb) = (ia.next(), ib.next());
     let (mut grp_add, mut grp_del): (Option<usize>, Option<usize>) = (None, None);
     let (mut add_values, mut del_values) = (0usize, 0usize);
@@ -970,6 +1216,9 @@ pub fn diff_registry(
                     if a.denied || b.denied {
                         suppress = Some(a.path.clone());
                     } else {
+                        if let Some(pc) = perms.and_then(|x| x.diff(REGISTRY_SECURITY, a.sec, REGISTRY_SECURITY, b.sec, Kind::Key)) {
+                            out.push(key_permissions(&b.path, pc));
+                        }
                         diff_values(&a, &b, out);
                     }
                 }
@@ -993,6 +1242,23 @@ pub fn diff_registry(
         }
     }
     Ok(())
+}
+
+/// The change of a key's permissions: a point of interest when every user may now change a key
+/// that starts programs or sets security (the registry rules' sensitive keys).
+fn key_permissions(key: &str, pc: PermChange) -> Change {
+    let mut c = Change::new("registry", ChangeKind::Modified, key.to_string());
+    c.key_path = key.to_string();
+    c.summary = pc.summary;
+    if !pc.opened.is_empty() && rules::registry_sensitivity(key, None).is_some() {
+        c.add_reason(&format!(
+            "{} can now change this registry key, which starts programs or sets security {}",
+            pc.opened.join(", "),
+            EVERY_USER_REASON
+        ));
+    }
+    c.props.push(pc.prop);
+    c
 }
 
 /// Groups an added or deleted key with its subkeys. Deleted subtrees keep their values so they can be restored.
@@ -1514,7 +1780,7 @@ pub fn classify(changes: &mut [Change]) {
     changes.par_iter_mut().for_each(|c| match c.category.as_str() {
         "files" => {
             // Moved: noise only when it stayed in places that are noise
-            c.noise = rules::is_file_noise(&c.path) && (c.old_path.is_empty() || rules::is_file_noise(&c.old_path));
+            c.noise = rules::is_file_noise(&c.path) && (c.old_path.is_empty() || rules::is_file_noise(&c.old_path)) && !never_noise(c);
             if c.kind != ChangeKind::Deleted {
                 if let Some(r) = rules::file_sensitivity(&c.path, c.is_dir) {
                     c.add_reason(r);
@@ -1527,8 +1793,10 @@ pub fn classify(changes: &mut [Change]) {
             }
         }
         "registry" => {
-            c.noise = rules::is_registry_noise(&c.key_path, c.value_name.as_deref());
-            if c.kind != ChangeKind::Deleted || c.is_dir {
+            c.noise = rules::is_registry_noise(&c.key_path, c.value_name.as_deref()) && !never_noise(c);
+            // A key's permissions: a point of interest only when every user may now change it (see `key_permissions`)
+            let permissions = c.value_name.is_none() && !c.is_dir;
+            if (c.kind != ChangeKind::Deleted || c.is_dir) && !permissions {
                 if let Some(r) = rules::registry_sensitivity(&c.key_path, c.value_name.as_deref()) {
                     c.add_reason(r);
                 }
@@ -1986,7 +2254,7 @@ mod tests {
         let mut out = Vec::new();
         let p = ScanProgress::new();
         let mut n = 0;
-        diff_files(&mut a.into_iter(), &mut b.into_iter(), true, None, &mut out, &p, &mut n).unwrap();
+        diff_files(&mut a.into_iter(), &mut b.into_iter(), FileDiff { same_method: true, ..Default::default() }, &mut out, &p, &mut n).unwrap();
         let s: Vec<String> = out.iter().map(|c| format!("{:?} {} {}", c.kind, c.path, c.file_count)).collect();
         assert_eq!(
             s,
@@ -2021,7 +2289,8 @@ mod tests {
     fn diff(a: Vec<DirRecord>, b: Vec<DirRecord>) -> Vec<String> {
         let mut out = Vec::new();
         let mut n = 0;
-        diff_files(&mut a.into_iter(), &mut b.into_iter(), true, None, &mut out, &ScanProgress::new(), &mut n).unwrap();
+        diff_files(&mut a.into_iter(), &mut b.into_iter(), FileDiff { same_method: true, ..Default::default() }, &mut out, &ScanProgress::new(), &mut n)
+            .unwrap();
         // Summaries of added and deleted items depend on the time zone (dates) or come later (groups)
         let summary = |c: &Change| if c.kind == ChangeKind::Modified { c.summary.clone() } else { String::new() };
         out.iter().map(|c| format!("{:?} {} <- {} | {}", c.kind, c.path, c.old_path, summary(c))).collect()
@@ -2465,7 +2734,8 @@ mod tests {
         let after = vec![rec(r"C:\T", 0, &[("a.exe", 10, 5), ("b.txt", 10, 6), ("c.txt", 10, 77), ("d.dll", 11, 8)])];
         let mut out = Vec::new();
         let mut n = 0;
-        diff_files(&mut before.into_iter(), &mut after.into_iter(), true, Some(&q), &mut out, &ScanProgress::new(), &mut n)
+        let how = FileDiff { same_method: true, quiet: Some(&q), perms: None };
+        diff_files(&mut before.into_iter(), &mut after.into_iter(), how, &mut out, &ScanProgress::new(), &mut n)
             .unwrap();
         let s: Vec<(String, bool)> = out.iter().map(|c| (c.path.clone(), c.sensitive)).collect();
         assert_eq!(
@@ -2551,5 +2821,306 @@ mod tests {
         assert_eq!(found[1].0, "tool.exe");
         assert!(found[1].1.ends_with("in both snapshots (the program set its dates afterwards)"), "{}", found[1].1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Writes a snapshot of folders, keys and security descriptors.
+    fn file_snapshot(dir: &std::path::Path, name: &str, h: SnapshotHeader, dirs: &[DirRecord], keys: &[RegKeyRecord], tables: &[SecurityTable]) -> String {
+        use crate::snapshot::SectionWriter;
+        let file = dir.join(format!("{}.dsnap", name)).to_string_lossy().to_string();
+        let parts: Vec<String> = (0..6).map(|i| dir.join(format!("{}-part{}", name, i)).to_string_lossy().to_string()).collect();
+        let mut w: Vec<SectionWriter> = parts.iter().map(|p| SectionWriter::create(p).unwrap()).collect();
+        for d in dirs {
+            w[0].dir(d).unwrap();
+        }
+        for k in keys {
+            w[1].key(k).unwrap();
+        }
+        for t in tables {
+            w[5].security(t).unwrap();
+        }
+        for x in w {
+            x.finish().unwrap();
+        }
+        let h = SnapshotHeader { app_version: env!("CARGO_PKG_VERSION").into(), file_method: "NTFS master file table".into(), ..h };
+        crate::snapshot::commit(&file, &h, &parts).unwrap();
+        file
+    }
+
+    fn sec_dir(path: &str, sec: u32, files: &[(&str, u32)]) -> DirRecord {
+        DirRecord {
+            path: path.into(),
+            sec,
+            files: files.iter().map(|&(n, s)| FileEntry { name: n.into(), size: 10, mtime: 5, ctime: 5, sec: s, ..Default::default() }).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn table(scope: &str, entries: &[(u32, &str)]) -> SecurityTable {
+        SecurityTable { scope: scope.into(), entries: entries.iter().map(|&(i, s)| (i, s.to_string())).collect(), names: Vec::new() }
+    }
+
+    #[test]
+    fn permissions_of_files_and_keys() {
+        let dir = std::env::temp_dir().join(format!("deltascope-perms-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        const FOLDER: &str = "O:BAD:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;0x1200a9;;;BU)";
+        const OPEN_FOLDER: &str = "O:BAD:AI(A;OICI;0x100116;;;BU)(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;0x1200a9;;;BU)";
+        const FILE: &str = "O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;0x1200a9;;;BU)";
+        const OPEN_FILE: &str = "O:BAD:AI(A;;FA;;;BU)(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;0x1200a9;;;BU)";
+        const INHERITED_ONLY: &str = "O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;0x1301bf;;;BU)";
+        const BOB: &str = "O:S-1-5-21-1-2-3-1001D:AI(A;ID;FA;;;S-1-5-21-1-2-3-1001)";
+        const BOB_TO_ADMINS: &str = "O:BAD:AI(A;ID;FA;;;S-1-5-21-1-2-3-1001)";
+        const KEY: &str = "O:BAD:AI(A;CIID;KA;;;SY)(A;CIID;KA;;;BA)(A;CIID;KR;;;BU)";
+        const OPEN_KEY: &str = "O:BAD:AI(A;CI;KW;;;AU)(A;CIID;KA;;;SY)(A;CIID;KA;;;BA)(A;CIID;KR;;;BU)";
+        let run_key = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+        let h = SnapshotHeader {
+            has_files: true,
+            has_registry: true,
+            file_roots: vec![r"C:\".into()],
+            reg_roots: vec!["HKLM".into()],
+            ..Default::default()
+        };
+        let before = [
+            sec_dir(r"C:\", 0, &[]),
+            sec_dir(r"C:\Program Files\App", 10, &[("app.exe", 11), ("data.bin", 11), ("readme.txt", 11)]),
+            sec_dir(r"C:\Users\Bob", 20, &[("notes.txt", 21), ("tool.exe", 0)]),
+        ];
+        let after = [
+            sec_dir(r"C:\", 0, &[]),
+            sec_dir(r"C:\Program Files\App", 30, &[("app.exe", 31), ("data.bin", 11), ("readme.txt", 32)]),
+            sec_dir(r"C:\Users\Bob", 20, &[("notes.txt", 33), ("tool.exe", 31)]),
+        ];
+        let keys = |run: u32, test: u32| {
+            vec![
+                RegKeyRecord { path: run_key.into(), sec: run, ..Default::default() },
+                RegKeyRecord { path: r"HKLM\SOFTWARE\Test".into(), sec: test, ..Default::default() },
+            ]
+        };
+        let a_tables = [table("C:", &[(10, FOLDER), (11, FILE), (20, FOLDER), (21, BOB)]), table(REGISTRY_SECURITY, &[(1, KEY), (2, FILE)])];
+        let b_tables = [
+            table("C:", &[(11, FILE), (20, FOLDER), (30, OPEN_FOLDER), (31, OPEN_FILE), (32, INHERITED_ONLY), (33, BOB_TO_ADMINS)]),
+            // Other numbers for the same descriptors: only the descriptors count
+            table(REGISTRY_SECURITY, &[(7, OPEN_KEY), (8, FILE)]),
+        ];
+        let a = file_snapshot(&dir, "a", h.clone(), &before, &keys(1, 2), &a_tables);
+        let b = file_snapshot(&dir, "b", h.clone(), &after, &keys(7, 8), &b_tables);
+        let r = run(&a, &b, &ScanProgress::new(), false).unwrap();
+        let found: Vec<(&str, bool)> = r.changes.iter().map(|c| (c.path.as_str(), c.sensitive)).collect();
+        assert_eq!(
+            found,
+            vec![(r"C:\Program Files\App", true), (r"C:\Program Files\App\app.exe", true), (r"C:\Users\Bob\notes.txt", false), (run_key, true)],
+            "{:?}",
+            r.changes.iter().map(|c| (&c.path, &c.summary, &c.reason)).collect::<Vec<_>>()
+        );
+        let get = |p: &str| r.changes.iter().find(|c| c.path == p).unwrap();
+        let folder = get(r"C:\Program Files\App");
+        assert!(folder.is_dir && folder.reason.starts_with("Users can now add or change files in this folder"), "{}", folder.reason);
+        assert_eq!(folder.summary, "Granted to Users: write");
+        assert_eq!(folder.props[0].name, PERMISSIONS);
+        assert_eq!(folder.props[0].after, "Owner: Administrators · Write: Users · Full control: SYSTEM, Administrators · Read and run: Users");
+        assert!(get(r"C:\Program Files\App\app.exe").reason.starts_with("Users can now change this program or script"));
+        let notes = get(r"C:\Users\Bob\notes.txt");
+        assert_eq!(notes.summary, "Owner: S-1-5-21-1-2-3-1001 → Administrators");
+        let key = get(run_key);
+        assert!(key.reason.starts_with("Authenticated Users can now change this registry key"), "{}", key.reason);
+        assert_eq!((key.key_path.as_str(), key.value_name.is_none(), key.summary.as_str()), (run_key, true, "Granted to Authenticated Users: write"));
+        assert!(crate::text::details(key, 10).contains("Permissions : Owner: Administrators · Full control: SYSTEM, Administrators · Read: Users  →  "));
+        assert!(!r.warnings.iter().any(|w| w.contains("permissions")), "{:?}", r.warnings);
+
+        // A snapshot without descriptors (an older version, a walk): nothing is compared, a note says why
+        let old = file_snapshot(&dir, "old", h, &before, &keys(1, 2), &[]);
+        let r = run(&old, &b, &ScanProgress::new(), false).unwrap();
+        assert!(r.changes.is_empty(), "{:?}", r.changes.iter().map(|c| &c.path).collect::<Vec<_>>());
+        assert!(r.warnings.iter().any(|w| w.contains("The permissions of files are recorded by DeltaScope 1.5.0")), "{:?}", r.warnings);
+        assert!(r.warnings.iter().any(|w| w.contains("The permissions of registry keys are recorded since DeltaScope 1.5.0")), "{:?}", r.warnings);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn creation_dates_set_back() {
+        const DAY: u64 = 86_400 * 10_000_000;
+        let t = 133_000_000_000_000_000u64;
+        let f = |name: &str, id: u64, ctime: u64, backdated: u32| FileEntry {
+            name: name.into(),
+            size: 10,
+            mtime: t,
+            ctime,
+            id,
+            backdated,
+            ..Default::default()
+        };
+        let dir = |path: &str, files: Vec<FileEntry>| DirRecord { path: path.into(), files, ..Default::default() };
+        let before = vec![
+            dir(r"C:\Tools", vec![f("moved.exe", 1, t, 0), f("notes.txt", 2, t, 0), f("same.exe", 3, t, 0), f("stamped.dll", 4, t, 0)]),
+            dir(r"C:\Windows\System32", vec![f("k.dll", 5, t, 0), f("stomped.sys", 6, t, 0)]),
+        ];
+        let after = vec![
+            dir(
+                r"C:\Tools",
+                vec![f("moved.exe", 1, t - 400 * DAY, 0), f("notes.txt", 2, t - 3 * DAY, 0), f("same.exe", 3, t + DAY, 0), f("stamped.dll", 4, t, 30 * 86_400)],
+            ),
+            // Replaced by Windows Update with an older date; the same file with its date moved back
+            dir(r"C:\Windows\System32", vec![f("k.dll", 50, t - 100 * DAY, 0), f("stomped.sys", 6, t - DAY, 0)]),
+        ];
+        let compare = |same_method: bool| {
+            let mut out = Vec::new();
+            let how = FileDiff { same_method, ..Default::default() };
+            diff_files(&mut before.clone().into_iter(), &mut after.clone().into_iter(), how, &mut out, &ScanProgress::new(), &mut 0).unwrap();
+            classify(&mut out);
+            out
+        };
+        let out = compare(true);
+        let found: Vec<(&str, bool)> = out.iter().map(|c| (path_file_name(&c.path), c.sensitive)).collect();
+        assert_eq!(found, vec![("moved.exe", true), ("notes.txt", false), ("stamped.dll", true), ("k.dll", true), ("stomped.sys", true)]);
+        let get = |out: &[Change], n: &str| out.iter().find(|c| path_file_name(&c.path) == n).unwrap().clone();
+        let moved = get(&out, "moved.exe");
+        assert_eq!(moved.props.len(), 1);
+        assert_eq!((moved.props[0].name.as_str(), moved.props[0].before.clone()), ("Created", text::filetime(t)));
+        assert!(moved.reason.starts_with("Its creation date was set back by 400 days between the two snapshots"), "{}", moved.reason);
+        let stamped = get(&out, "stamped.dll");
+        assert_eq!((stamped.props[0].name.as_str(), stamped.props[0].before.as_str(), stamped.props[0].after.as_str()), ("Creation date set back by", "none", "30 days"));
+        assert!(stamped.reason.contains("30 days"), "{}", stamped.reason);
+        assert!(stamped.info.iter().any(|(k, _)| k == "Appeared in its folder"));
+        // Replaced in the Windows folder: the date shows, the reason only says where it is
+        assert!(!get(&out, "k.dll").reason.contains(crate::suspicious::BACKDATED), "{}", get(&out, "k.dll").reason);
+        assert!(get(&out, "stomped.sys").reason.contains(crate::suspicious::BACKDATED), "{}", get(&out, "stomped.sys").reason);
+        // Read in two different ways: how far dates were set back is not compared
+        let out = compare(false);
+        assert!(!out.iter().any(|c| path_file_name(&c.path) == "stamped.dll"));
+        assert!(get(&out, "moved.exe").sensitive);
+    }
+
+    #[test]
+    fn efi_system_partition_on_one_side_or_both() {
+        let dir = std::env::temp_dir().join(format!("deltascope-efi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let efi = r"\\?\Volume{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}\";
+        let boot = format!(r"{}EFI\Boot", efi);
+        let files = |list: &[(&str, u64)]| list.iter().map(|&(n, s)| FileEntry { name: n.into(), size: s, mtime: 7, ..Default::default() }).collect();
+        let data = DirRecord { path: r"C:\Data".into(), files: files(&[("a.txt", 1)]), ..Default::default() };
+        let without = SnapshotHeader { has_files: true, file_roots: vec![r"C:\Data".into()], ..Default::default() };
+        let with = SnapshotHeader { file_roots: vec![efi.into(), r"C:\Data".into()], efi_root: efi.into(), ..without.clone() };
+        let esp = |bootx64: u64, extra: bool| {
+            let mut v = vec![
+                DirRecord { path: efi.into(), ..Default::default() },
+                DirRecord { path: format!(r"{}EFI", efi), ..Default::default() },
+                DirRecord { path: boot.clone(), files: files(&[("bootx64.efi", bootx64), ("readme.txt", 1)]), ..Default::default() },
+            ];
+            if extra {
+                v.push(DirRecord { path: format!(r"{}EFI\Evil", efi), files: files(&[("grub.efi", 9)]), ..Default::default() });
+            }
+            v.push(data.clone());
+            v
+        };
+        let a = file_snapshot(&dir, "a", without, std::slice::from_ref(&data), &[], &[]);
+        let b = file_snapshot(&dir, "b", with.clone(), &esp(100, false), &[], &[]);
+        let c = file_snapshot(&dir, "c", with, &esp(200, true), &[], &[]);
+        // Read by one snapshot only: not compared, and said so
+        for (x, y) in [(&a, &b), (&b, &a)] {
+            let r = run(x, y, &ScanProgress::new(), false).unwrap();
+            assert!(r.changes.is_empty(), "{:?}", r.changes.iter().map(|c| &c.path).collect::<Vec<_>>());
+            assert!(r.warnings.iter().any(|w| w.starts_with("Only one of the two snapshots read the EFI system partition")), "{:?}", r.warnings);
+            assert!(!r.warnings.iter().any(|w| w.starts_with("The scanned folders differ")), "{:?}", r.warnings);
+        }
+        // Read by both: its boot programs are points of interest
+        let r = run(&b, &c, &ScanProgress::new(), false).unwrap();
+        let found: Vec<(String, ChangeKind, bool)> = r.changes.iter().map(|c| (c.path.clone(), c.kind, c.sensitive)).collect();
+        assert_eq!(
+            found,
+            vec![(format!(r"{}\bootx64.efi", boot), ChangeKind::Modified, true), (format!(r"{}EFI\Evil", efi), ChangeKind::Added, true)]
+        );
+        for c in &r.changes {
+            assert!(c.reason.contains("EFI system partition") && c.reason.contains("bootmgfw.efi"), "{}", c.reason);
+            assert!(c.info.contains(&("Volume".to_string(), EFI_LABEL.to_string())));
+        }
+        assert_eq!(path_parent(&r.changes[1].path), format!(r"{}EFI", efi));
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// As administrator, changes this PC: write access granted to Users on a folder of Program
+    /// Files (icacls), modify access to Authenticated Users on a program in it, and write access to
+    /// Users on a key of Image File Execution Options; snapshots before and after show each as a
+    /// "Permissions" change and a point of interest.
+    #[test]
+    #[ignore]
+    fn permissions_on_this_pc() {
+        use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+        use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+        use windows_sys::Win32::System::Registry::{RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetKeySecurity, HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_WOW64_64KEY};
+        if !crate::win::is_admin() {
+            println!("needs administrator rights");
+            return;
+        }
+        let id = std::process::id();
+        let folder = format!(r"{}\Program Files\DeltaScope-perms-{}", &crate::win::windows_dir()[..2], id);
+        let tool = format!(r"{}\tool.exe", folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&tool, b"MZ").unwrap();
+        let sub = format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\deltascope-perms-{}.exe", id);
+        let key = format!(r"HKLM\{}", sub);
+        let mut h: HKEY = std::ptr::null_mut();
+        let rc = unsafe {
+            RegCreateKeyExW(HKEY_LOCAL_MACHINE, crate::win::wide(&sub).as_ptr(), 0, std::ptr::null(), 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, std::ptr::null(), &mut h, std::ptr::null_mut())
+        };
+        assert_eq!(rc, 0);
+        let out = std::env::temp_dir().join(format!("deltascope-perms-live-{}", id));
+        let snap = |name: &str| {
+            let o = crate::scan::ScanOptions {
+                name: name.into(),
+                file_roots: vec![folder.clone()],
+                reg_roots: vec![key.clone()],
+                system: false,
+                prefer_mft: true,
+                output_dir: out.to_string_lossy().to_string(),
+                output_file: Some(out.join(format!("{}.dsnap", name)).to_string_lossy().to_string()),
+                ..Default::default()
+            };
+            let t = Instant::now();
+            let f = crate::scan::take_snapshot(&o, &ScanProgress::new()).unwrap();
+            let r = SnapshotReader::open(&f).unwrap();
+            let tables = r.security().unwrap();
+            println!(
+                "snapshot {}: {} ms, {}, descriptors: {}",
+                name,
+                t.elapsed().as_millis(),
+                r.header.file_method,
+                tables.iter().map(|t| format!("{} {}", t.scope, t.entries.len())).collect::<Vec<_>>().join(", ")
+            );
+            f
+        };
+        let a = snap("before");
+        let icacls = |path: &str, grant: &str| {
+            let s = std::process::Command::new("icacls").arg(path).arg("/grant").arg(grant).output().unwrap();
+            assert!(s.status.success(), "{}", String::from_utf8_lossy(&s.stdout));
+        };
+        icacls(&folder, "*S-1-5-32-545:(OI)(CI)W");
+        icacls(&tool, "*S-1-5-11:M");
+        unsafe {
+            let mut sd = std::ptr::null_mut();
+            let sddl = crate::win::wide("D:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;KR;;;BU)(A;CI;KW;;;BU)");
+            assert!(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, std::ptr::null_mut()) != 0);
+            assert_eq!(RegSetKeySecurity(h, DACL_SECURITY_INFORMATION, sd), 0);
+            windows_sys::Win32::Foundation::LocalFree(sd);
+            RegCloseKey(h);
+        }
+        let b = snap("after");
+        let res = run(&a, &b, &ScanProgress::new(), false);
+        let _ = std::fs::remove_dir_all(&folder);
+        unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, crate::win::wide(&sub).as_ptr()) };
+        let _ = std::fs::remove_dir_all(&out);
+        let res = res.unwrap();
+        for c in &res.changes {
+            println!("{:?} {} | {} | {}", c.kind, if c.category == "files" { path_file_name(&c.path) } else { "(test key)" }, c.summary, c.reason);
+        }
+        let get = |p: &str| res.changes.iter().find(|c| name_eq(&c.path, p)).unwrap_or_else(|| panic!("no change of {}", p));
+        for p in [&folder, &tool, &key] {
+            let c = get(p);
+            assert!(c.props.iter().any(|x| x.name == PERMISSIONS), "{}", c.summary);
+            assert!(c.sensitive, "{}", c.summary);
+        }
+        assert_eq!(get(&folder).summary, "Granted to Users: write");
+        assert!(get(&tool).summary.contains("Granted to Authenticated Users: modify"), "{}", get(&tool).summary);
+        assert!(get(&key).reason.starts_with("Users can now change this registry key"), "{}", get(&key).reason);
     }
 }

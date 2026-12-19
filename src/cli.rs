@@ -23,7 +23,10 @@ Usage:
       --no-files            Do not scan files
       --no-registry         Do not scan the registry
       --no-system           Do not scan services, drivers, tasks, processes, ports...
-      --no-mft              Never read the NTFS master file table directly (admin only)
+      --no-mft              Never read the NTFS master file table directly (admin only; it also
+                            records permissions and creation dates set back)
+      --no-efi              Do not read the EFI system partition (read by default as administrator,
+                            with the drives of the settings)
       --shadow-copy         Also keep a shadow copy of the drive, to bring deleted and changed files
                             back from (admin only; deleted with the snapshot)
       --out <folder>        Where to save the snapshot (default: the Snapshots folder)
@@ -79,7 +82,7 @@ Usage:
                                                     another snapshot and shows what changed. As
                                                     administrator, each change names the program that
                                                     made it, and other programs' changes are noise.
-      --root, --no-files, --no-registry, --no-system, --no-mft, --out    As for snap
+      --root, --no-files, --no-registry, --no-system, --no-mft, --no-efi, --out    As for snap
       --html, --csv, --json, --undo, --include-noise, --verbose, --filter, --no-signatures    As for compare
       --program, --hide-program    As for monitor
   DeltaScope-cli check [<snapshot>] [options]       Security check of the PC as it is now, or of a snapshot
@@ -340,6 +343,11 @@ fn snapshot_options(a: &mut Args, s: &Settings) -> Result<ScanOptions, Fail> {
     if a.flag("--no-mft") {
         o.prefer_mft = false;
     }
+    if a.flag("--no-efi") {
+        if let Some(efi) = win::efi_partition() {
+            o.file_roots.retain(|r| !crate::model::name_eq(r, &efi));
+        }
+    }
     o.shadow_copy = a.flag("--shadow-copy") || s.shadow_copies;
     if o.shadow_copy && !win::is_admin() {
         say("Note: no shadow copy is made without administrator rights.");
@@ -505,6 +513,7 @@ fn split_record_args(args: &[String]) -> (Vec<String>, Option<String>, Vec<Strin
         "--no-registry",
         "--no-system",
         "--no-mft",
+        "--no-efi",
         "--shadow-copy",
         "--include-noise",
         "--verbose",
@@ -1476,7 +1485,7 @@ fn summary(file: &str) -> Result<(), Fail> {
             "  Files: {} in {} folders, in {}{}",
             text::num(h.file_count),
             text::num(h.dir_count),
-            h.file_roots.join(", "),
+            h.roots_text(", "),
             if h.file_method.is_empty() { String::new() } else { format!(" (read with: {})", h.file_method) }
         ));
     } else {

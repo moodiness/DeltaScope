@@ -1,4 +1,4 @@
-//! Snapshot file format (.dsnap, version 5; versions 2 to 4 are still read).
+//! Snapshot file format (.dsnap, version 6; versions 2 to 5 are still read).
 //!
 //! Layout:
 //!   "DSNAP" + version byte
@@ -9,7 +9,10 @@
 //!   since 2.3, a fourth section: the files each volume's change journal knew to be written
 //!     (older versions ignore it, as they ignore the end of the header they do not know);
 //!   since 2.4, a fifth section: the signatures, hashes and versions of the programs that the
-//!     system items start or load.
+//!     system items start or load;
+//!   since 1.5.0 (version 6), a sixth section: the owners and access lists (security descriptors)
+//!     the snapshot saw, once per volume and once for the registry, in SDDL, with the names of the
+//!     accounts they give by SID.
 //! Records: tag byte (1 = record, 0 = end), LEB128 integers, length-prefixed UTF-8 strings.
 //! Paths are prefix-compressed against the previous path of the same section; an encoder that
 //! starts empty always writes a full path, so independently encoded blobs can be concatenated.
@@ -20,20 +23,24 @@
 //! Version 5 has the layout of version 4: DeltaScope writes it since 1.0.0. Versions 2 to 4 come
 //! from the development versions numbered 2.0 to 2.5 that came before, whose numbers rank below
 //! 1.0.0 (`SnapshotHeader::pre_release`).
+//! Version 6 (1.5.0) adds the NTFS security ID of each folder and file (master file table only,
+//! each file's as a difference from the previous one of its folder), the number of each registry
+//! key's security descriptor in the sixth section, and, at the end of the header, which root is
+//! the EFI system partition. DeltaScope 1.4 and older refuse version 6 files.
 
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 
 use crate::model::{
-    fnv64, DirRecord, FileEntry, JournalWrite, JournalWrites, ProgramFacts, RegKeyRecord, RegValue, ShadowCopy, SnapshotHeader,
-    SysItem, VolumeJournal,
+    fnv64, DirRecord, FileEntry, JournalWrite, JournalWrites, ProgramFacts, RegKeyRecord, RegValue, SecurityTable, ShadowCopy,
+    SnapshotHeader, SysItem, VolumeJournal,
 };
 
 /// FILETIME ticks per second.
 const TICKS: u64 = 10_000_000;
 
 const MAGIC: &[u8; 5] = b"DSNAP";
-pub const VERSION: u8 = 5;
+pub const VERSION: u8 = 6;
 /// Oldest version still read.
 const MIN_VERSION: u8 = 2;
 /// First version written since 1.0.0: older files come from the development versions.
@@ -136,7 +143,9 @@ impl Enc {
         let (mut prev, seq) = split_id(d.id);
         self.varint(prev);
         self.varint(seq);
+        self.varint(d.sec as u64);
         self.varint(d.files.len() as u64);
+        let mut prev_sec = d.sec;
         for f in &d.files {
             self.str(&f.name);
             self.varint(f.size);
@@ -153,6 +162,8 @@ impl Enc {
             self.varint(zigzag(index as i64 - prev as i64));
             self.varint(seq);
             prev = index;
+            self.varint(zigzag(f.sec as i64 - prev_sec as i64));
+            prev_sec = f.sec;
         }
     }
 
@@ -161,6 +172,7 @@ impl Enc {
         self.path(&k.path);
         self.u8(k.denied as u8);
         self.varint(k.mtime / TICKS);
+        self.varint(k.sec as u64);
         self.varint(k.values.len() as u64);
         for v in &k.values {
             self.str(&v.name);
@@ -213,6 +225,23 @@ impl Enc {
         for (k, v) in &f.info {
             self.str(k);
             self.str(v);
+        }
+    }
+
+    pub fn security(&mut self, t: &SecurityTable) {
+        self.u8(TAG_RECORD);
+        self.str(&t.scope);
+        self.varint(t.entries.len() as u64);
+        let mut prev = 0u32;
+        for (id, sddl) in &t.entries {
+            self.varint(zigzag(*id as i64 - prev as i64));
+            self.str(sddl);
+            prev = *id;
+        }
+        self.varint(t.names.len() as u64);
+        for (sid, name) in &t.names {
+            self.str(sid);
+            self.str(name);
         }
     }
 
@@ -295,6 +324,11 @@ impl SectionWriter {
 
     pub fn program(&mut self, f: &ProgramFacts) -> io::Result<()> {
         self.enc.program(f);
+        self.maybe_flush()
+    }
+
+    pub fn security(&mut self, t: &SecurityTable) -> io::Result<()> {
+        self.enc.security(t);
         self.maybe_flush()
     }
 
@@ -470,6 +504,11 @@ impl Dec {
             prev = self.varint()? & ID_INDEX;
             d.id = join_id(prev, self.varint()?);
         }
+        let secs = self.version >= 6;
+        if secs {
+            d.sec = self.varint()? as u32;
+        }
+        let mut prev_sec = d.sec;
         let n = self.varint()? as usize;
         if n > 50_000_000 {
             return Err(bad("file count"));
@@ -495,7 +534,12 @@ impl Dec {
                 id = join_id(index, self.varint()?);
                 prev = index;
             }
-            files.push(FileEntry { name, size, mtime, ctime, attr, streams, id, backdated });
+            let mut sec = 0;
+            if secs {
+                sec = (prev_sec as i64).wrapping_add(unzigzag(self.varint()?)) as u32;
+                prev_sec = sec;
+            }
+            files.push(FileEntry { name, size, mtime, ctime, attr, streams, id, backdated, sec });
         }
         d.files = files;
         Ok(Some(d))
@@ -508,6 +552,7 @@ impl Dec {
         let path = self.path()?;
         let denied = self.u8()? != 0;
         let mtime = if self.version >= 4 { self.varint()?.saturating_mul(TICKS) } else { 0 };
+        let sec = if self.version >= 6 { self.varint()? as u32 } else { 0 };
         let n = self.varint()? as usize;
         if n > 10_000_000 {
             return Err(bad("value count"));
@@ -526,7 +571,7 @@ impl Dec {
             };
             values.push(RegValue { name, vtype, len, hash, data });
         }
-        Ok(Some(RegKeyRecord { path, denied, values, mtime }))
+        Ok(Some(RegKeyRecord { path, denied, values, mtime, sec }))
     }
 
     pub fn next_program(&mut self) -> io::Result<Option<ProgramFacts>> {
@@ -586,6 +631,34 @@ impl Dec {
             it.props.insert(k, v);
         }
         Ok(Some(it))
+    }
+
+    pub fn next_security(&mut self) -> io::Result<Option<SecurityTable>> {
+        if !self.tag()? {
+            return Ok(None);
+        }
+        let scope = self.str()?;
+        let n = self.varint()? as usize;
+        if n > 50_000_000 {
+            return Err(bad("security descriptor count"));
+        }
+        let mut entries = Vec::with_capacity(n.min(1 << 16));
+        let mut prev = 0u32;
+        for _ in 0..n {
+            let id = (prev as i64).wrapping_add(unzigzag(self.varint()?)) as u32;
+            entries.push((id, self.str()?));
+            prev = id;
+        }
+        let n = self.varint()? as usize;
+        if n > 1_000_000 {
+            return Err(bad("account count"));
+        }
+        let mut names = Vec::with_capacity(n.min(1 << 12));
+        for _ in 0..n {
+            let sid = self.str()?;
+            names.push((sid, self.str()?));
+        }
+        Ok(Some(SecurityTable { scope, entries, names }))
     }
 
     pub fn next_journal(&mut self) -> io::Result<Option<JournalWrites>> {
@@ -738,6 +811,8 @@ fn encode_header(h: &SnapshotHeader) -> Vec<u8> {
         e.str(&s.device);
         e.str(&s.created);
     }
+    // Since 1.5.0: the root that is the EFI system partition
+    e.str(&h.efi_root);
     e.buf
 }
 
@@ -832,6 +907,9 @@ fn decode_header(b: &[u8]) -> io::Result<SnapshotHeader> {
             h.shadows.push(ShadowCopy { volume: c.str()?, id: c.str()?, device: c.str()?, created: c.str()? });
         }
     }
+    if c.p < b.len() {
+        h.efi_root = c.str()?;
+    }
     Ok(h)
 }
 
@@ -868,7 +946,7 @@ pub struct SnapshotReader {
     pub header: SnapshotHeader,
     path: String,
     /// Where each section starts: 3, 4 with the change journals (since 2.3), 5 with the programs
-    /// (since 2.4).
+    /// (since 2.4), 6 with the security descriptors (since 1.5.0).
     offsets: Vec<u64>,
     /// Format version of the file.
     version: u8,
@@ -905,9 +983,9 @@ impl SnapshotReader {
         header.file_path = path.to_string();
         header.file_size = size;
         header.pre_release = m[5] < RELEASE_VERSION;
-        let mut offsets = Vec::with_capacity(5);
+        let mut offsets = Vec::with_capacity(6);
         let mut pos = 10 + hl as u64;
-        for i in 0..5 {
+        for i in 0..6 {
             if i >= 3 && pos.saturating_add(8) > size {
                 break;
             }
@@ -964,6 +1042,20 @@ impl SnapshotReader {
         Ok(v)
     }
 
+    /// The owners and access lists the snapshot saw, per volume and for the registry (none before
+    /// 1.5.0).
+    pub fn security(&self) -> io::Result<Vec<SecurityTable>> {
+        if self.offsets.len() < 6 {
+            return Ok(Vec::new());
+        }
+        let mut d = self.dec(5)?;
+        let mut v = Vec::new();
+        while let Some(t) = d.next_security()? {
+            v.push(t);
+        }
+        Ok(v)
+    }
+
     /// The files each volume's change journal knew to be written (none before 2.3).
     pub fn journal_writes(&self) -> io::Result<Vec<JournalWrites>> {
         if self.offsets.len() < 4 {
@@ -986,7 +1078,7 @@ mod tests {
     fn roundtrip() {
         let dir = std::env::temp_dir().join(format!("dsnap-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let parts: [String; 4] = [0, 1, 2, 3].map(|i| dir.join(format!("p{}", i)).to_string_lossy().to_string());
+        let parts: [String; 6] = [0, 1, 2, 3, 4, 5].map(|i| dir.join(format!("p{}", i)).to_string_lossy().to_string());
         let d1 = DirRecord {
             path: "C:\\A".into(),
             files: vec![
@@ -999,15 +1091,17 @@ mod tests {
                     streams: vec![("Zone.Identifier".into(), 26)],
                     id: (3 << 48) | 90,
                     backdated: 86_400 * 400,
+                    sec: 0x105,
                 },
-                FileEntry { name: "y.txt".into(), id: (1 << 48) | 0xFFFF_FFFF_FFFF, ..Default::default() },
-                FileEntry { name: "z.txt".into(), id: (7 << 48) | 2, ..Default::default() },
+                FileEntry { name: "y.txt".into(), id: (1 << 48) | 0xFFFF_FFFF_FFFF, sec: 7, ..Default::default() },
+                FileEntry { name: "z.txt".into(), id: (7 << 48) | 2, sec: u32::MAX, ..Default::default() },
                 FileEntry { name: "zz.txt".into(), ..Default::default() },
             ],
             attr: 0x12,
             ctime: 11,
             mtime: 12,
             id: (2 << 48) | 100,
+            sec: 0x100,
             ..Default::default()
         };
         let d2 = DirRecord { path: "C:\\A\\é".into(), denied: true, ..Default::default() };
@@ -1023,6 +1117,7 @@ mod tests {
             denied: false,
             values: vec![RegValue::from_data("a".into(), 1, b"h\0i\0"), RegValue::from_data("big".into(), 3, &vec![7u8; 5000])],
             mtime: 133_000_000_420_000_000,
+            sec: 3,
         };
         let mut w = SectionWriter::create(&parts[1]).unwrap();
         w.key(&k).unwrap();
@@ -1045,11 +1140,26 @@ mod tests {
         let mut w = SectionWriter::create(&parts[3]).unwrap();
         w.journal(&journal).unwrap();
         w.finish().unwrap();
+        SectionWriter::create(&parts[4]).unwrap().finish().unwrap();
+        let tables = vec![
+            SecurityTable {
+                scope: "C:".into(),
+                entries: vec![(7, "O:BAD:PAI(A;OICI;FA;;;SY)".into()), (0x100, "O:SYD:AI(A;ID;0x1200a9;;;BU)".into()), (u32::MAX, "O:S-1-5-21-1-2-3-1001D:".into())],
+                names: vec![("S-1-5-21-1-2-3-1001".into(), r"PC\Bob".into())],
+            },
+            SecurityTable { scope: "Registry".into(), entries: vec![(3, "O:BAD:P(A;CI;KA;;;SY)".into())], names: Vec::new() },
+        ];
+        let mut w = SectionWriter::create(&parts[5]).unwrap();
+        for t in &tables {
+            w.security(t).unwrap();
+        }
+        w.finish().unwrap();
         let fin = dir.join("s.dsnap").to_string_lossy().to_string();
         let jpos = VolumeJournal { volume: "C:".into(), journal_id: 0x01D9_0000_1234, next_usn: 6_100_000, end_usn: 6_200_000 };
         let h = SnapshotHeader {
             name: "t".into(),
-            file_roots: vec!["C:\\".into()],
+            file_roots: vec!["C:\\".into(), r"\\?\Volume{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}\".into()],
+            efi_root: r"\\?\Volume{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}\".into(),
             journals: vec![jpos.clone()],
             shadows: vec![ShadowCopy {
                 volume: "C:".into(),
@@ -1065,15 +1175,19 @@ mod tests {
         assert!(!r.header.pre_release);
         assert_eq!(r.header.journals, vec![jpos.clone()]);
         assert_eq!(r.header.shadows, h.shadows);
+        assert_eq!(r.header.efi_root, h.efi_root);
+        assert_eq!(r.header.roots_text(", "), r"C:\, EFI system partition");
         assert_eq!(r.journal_writes().unwrap(), vec![journal]);
+        assert_eq!(r.security().unwrap(), tables);
         let dirs: Vec<_> = r.dirs().unwrap().collect();
         assert_eq!(dirs.len(), 2);
         assert_eq!(dirs[0].files, d1.files);
-        assert_eq!((dirs[0].attr, dirs[0].ctime, dirs[0].mtime, dirs[0].id), (0x12, 11, 12, (2 << 48) | 100));
+        assert_eq!((dirs[0].attr, dirs[0].ctime, dirs[0].mtime, dirs[0].id, dirs[0].sec), (0x12, 11, 12, (2 << 48) | 100, 0x100));
         assert_eq!(dirs[1].path, "C:\\A\\é");
         assert!(dirs[1].denied);
         let keys: Vec<_> = r.keys().unwrap().collect();
         assert_eq!(keys[0].values, k.values);
+        assert_eq!(keys[0].sec, 3);
         assert_eq!(r.system().unwrap(), vec![it]);
         drop(r);
 
@@ -1086,10 +1200,10 @@ mod tests {
             }
             w.finish().unwrap();
         }
-        let mut hb = encode_header(&SnapshotHeader { shadows: Vec::new(), ..h.clone() });
-        // Drop what 2.2 did not write: the journal end positions (count, then "C:" and 8 bytes) and
-        // the shadow copies (count)
-        hb.truncate(hb.len() - (1 + 1 + 2 + 8 + 1));
+        let mut hb = encode_header(&SnapshotHeader { shadows: Vec::new(), efi_root: String::new(), ..h.clone() });
+        // Drop what 2.2 did not write: the journal end positions (count, then "C:" and 8 bytes), the
+        // shadow copies (count) and the EFI system partition (empty)
+        hb.truncate(hb.len() - (1 + 1 + 2 + 8 + 1 + 1));
         let mut f = Vec::new();
         f.extend_from_slice(MAGIC);
         f.push(4);
@@ -1105,6 +1219,8 @@ mod tests {
         assert!(r.header.pre_release);
         assert_eq!(r.header.journals, vec![VolumeJournal { end_usn: 0, ..jpos }]);
         assert!(r.journal_writes().unwrap().is_empty());
+        assert!(r.security().unwrap().is_empty());
+        assert!(r.header.efi_root.is_empty());
         assert_eq!(r.system().unwrap().len(), 1);
         drop(r);
         let _ = fs::remove_dir_all(&dir);
@@ -1132,5 +1248,53 @@ mod tests {
         assert_eq!(r.files, vec![FileEntry { name: "x.txt".into(), size: 5, mtime: 1, ctime: 2, attr: 32, ..Default::default() }]);
         assert_eq!((r.attr, r.id), (0, 0));
         assert!(d.next_dir().unwrap().is_none());
+    }
+
+    /// Records of version 5 files (1.0.0 to 1.4.0): no security IDs, no key descriptors.
+    #[test]
+    fn reads_version_5() {
+        let mut e = Enc::new();
+        e.u8(TAG_RECORD);
+        e.path("C:\\A");
+        e.u8(0);
+        e.varint(0x10);
+        e.u64(11);
+        e.u64(12);
+        e.varint(100);
+        e.varint(2);
+        e.varint(2);
+        for (name, index) in [("x.exe", 90u64), ("y.txt", 91)] {
+            e.str(name);
+            e.varint(5);
+            e.u64(1);
+            e.u64(2);
+            e.varint(32);
+            e.varint(3600);
+            e.varint(0);
+            e.varint(zigzag(index as i64 - if name == "x.exe" { 100 } else { 90 }));
+            e.varint(1);
+        }
+        e.u8(TAG_RECORD);
+        e.path("HKLM\\X");
+        e.u8(0);
+        e.varint(13_300_000_000);
+        e.varint(1);
+        e.str("v");
+        e.varint(4);
+        e.varint(4);
+        e.u8(1);
+        e.varint(4);
+        e.buf.extend_from_slice(&7u32.to_le_bytes());
+        let mut d = Dec::from_raw(e.take());
+        d.version = 5;
+        let r = d.next_dir().unwrap().unwrap();
+        assert_eq!((r.path.as_str(), r.attr, r.ctime, r.mtime, r.id, r.sec), ("C:\\A", 0x10, 11, 12, (2 << 48) | 100, 0));
+        let f = &r.files;
+        assert_eq!((f[0].name.as_str(), f[0].id, f[0].backdated, f[0].sec), ("x.exe", (1 << 48) | 90, 3600, 0));
+        assert_eq!((f[1].name.as_str(), f[1].id, f[1].sec), ("y.txt", (1 << 48) | 91, 0));
+        let k = d.next_key().unwrap().unwrap();
+        assert_eq!((k.path.as_str(), k.mtime, k.sec), ("HKLM\\X", 13_300_000_000 * TICKS, 0));
+        assert_eq!(k.values, vec![RegValue::from_data("v".into(), 4, &7u32.to_le_bytes())]);
+        assert!(d.at_end());
     }
 }

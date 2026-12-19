@@ -44,6 +44,10 @@ pub struct FileEntry {
     /// older): a creation date set back afterwards, by an installer or a backup restoring dates,
     /// or by a program hiding a new file among old ones.
     pub backdated: u32,
+    /// NTFS security ID: the number its volume gives to the file's owner and access list, which
+    /// the snapshot records once per volume (see `SecurityTable`). Only the master file table
+    /// reader fills it; 0 when unknown (other file systems, directory walk, older snapshots).
+    pub sec: u32,
 }
 
 /// The files directly inside one folder. Subfolders are separate records.
@@ -51,7 +55,8 @@ pub struct FileEntry {
 /// which is the same order as sorting all the folder paths with `path_cmp`.
 #[derive(Clone, Debug, Default)]
 pub struct DirRecord {
-    /// Full path without a trailing backslash, except for drive roots ("C:\").
+    /// Full path without a trailing backslash, except for drive roots ("C:\") and volume roots
+    /// ("\\?\Volume{…}\", a volume without a drive letter such as the EFI system partition).
     pub path: String,
     /// The folder could not be listed (access denied).
     pub denied: bool,
@@ -67,6 +72,8 @@ pub struct DirRecord {
     pub mtime: u64,
     /// NTFS file ID of the folder (see `FileEntry::id`); 0 when unknown.
     pub id: u64,
+    /// NTFS security ID of the folder (see `FileEntry::sec`); 0 when unknown.
+    pub sec: u32,
 }
 
 /// One registry value. The data is kept when it is small, otherwise only its hash.
@@ -104,7 +111,26 @@ pub struct RegKeyRecord {
     /// When the key or one of its values last changed, as a FILETIME, to the second; 0 when
     /// unknown (snapshots made before 2.4).
     pub mtime: u64,
+    /// The key's owner and access list: its number in the registry's `SecurityTable` of the
+    /// snapshot; 0 when unknown (snapshots made before 1.5.0, the live monitor).
+    pub sec: u32,
 }
+
+/// The owners and access lists (security descriptors) a snapshot saw in one place: on a volume,
+/// where NTFS numbers them (`FileEntry::sec`), or in the registry, where the scan numbers them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SecurityTable {
+    /// The volume ("C:"), or `REGISTRY_SECURITY` for registry keys.
+    pub scope: String,
+    /// (number, owner and access list in SDDL, "O:BAD:PAI(A;;FA;;;SY)…"), sorted by number.
+    pub entries: Vec<(u32, String)>,
+    /// The names of the accounts the descriptors give by SID, as this PC knew them:
+    /// ("S-1-5-80-…", "NT SERVICE\TrustedInstaller").
+    pub names: Vec<(String, String)>,
+}
+
+/// `SecurityTable::scope` of the registry keys' descriptors.
+pub const REGISTRY_SECURITY: &str = "Registry";
 
 /// What a snapshot keeps of a program that its system items start or load (services, drivers,
 /// programs started with Windows, tasks, running programs and their DLLs), so that the program
@@ -243,9 +269,31 @@ pub struct SnapshotHeader {
     /// Shadow copies of drives made with the snapshot (since 2.3, optional): deleted and changed
     /// files can be brought back from them.
     pub shadows: Vec<ShadowCopy>,
+    /// The root of `file_roots` that is the EFI system partition ("\\?\Volume{…}\"), when the
+    /// snapshot read it (since 1.5.0); empty otherwise.
+    pub efi_root: String,
     /// Filled when the header is read from disk.
     pub file_path: String,
     pub file_size: u64,
+}
+
+/// What the GUI, the command line and the reports call the EFI system partition.
+pub const EFI_LABEL: &str = "EFI system partition";
+
+impl SnapshotHeader {
+    /// A root of `file_roots` as shown: "C:\", or "EFI system partition".
+    pub fn root_label(&self, root: &str) -> String {
+        if !self.efi_root.is_empty() && name_eq(root, &self.efi_root) {
+            EFI_LABEL.to_string()
+        } else {
+            root.to_string()
+        }
+    }
+
+    /// The roots of `file_roots` as shown, separated by `sep`.
+    pub fn roots_text(&self, sep: &str) -> String {
+        self.file_roots.iter().map(|r| self.root_label(r)).collect::<Vec<_>>().join(sep)
+    }
 }
 
 /// A shadow copy of a drive: how it was when the copy was made, kept by Windows until it is deleted
@@ -515,9 +563,17 @@ pub fn path_combine(dir: &str, name: &str) -> String {
     s
 }
 
-/// Parent folder ("C:\Windows" -> "C:\", "C:\" -> ""). Works on any length.
+/// Parent folder ("C:\Windows" -> "C:\", "C:\" -> ""). Works on any length. A volume root
+/// ("\\?\Volume{…}\") is the parent of its top folders and has none.
 pub fn path_parent(path: &str) -> &str {
     let t = path.trim_end_matches('\\');
+    if let Some(n) = volume_root_len(path) {
+        if t.len() < n {
+            return "";
+        }
+        let i = t.rfind('\\').unwrap_or(0);
+        return if i < n { &path[..n] } else { &t[..i] };
+    }
     match t.rfind('\\') {
         None => "",
         Some(i) => {
@@ -527,6 +583,21 @@ pub fn path_parent(path: &str) -> &str {
                 &t[..i]
             }
         }
+    }
+}
+
+/// Length of the volume root a path starts with, its last backslash included: a volume without a
+/// drive letter, named by its GUID ("\\?\Volume{c12a7328-…}\EFI" -> 49). None for other paths.
+pub fn volume_root_len(path: &str) -> Option<usize> {
+    const PREFIX: &str = r"\\?\Volume{";
+    let head = path.get(..PREFIX.len())?;
+    if !head.eq_ignore_ascii_case(PREFIX) {
+        return None;
+    }
+    let close = PREFIX.len() + path[PREFIX.len()..].find('}')?;
+    match path.as_bytes().get(close + 1) {
+        None | Some(b'\\') => Some(close + 2),
+        _ => None,
     }
 }
 
@@ -581,5 +652,26 @@ mod tests {
         assert_eq!(path_parent("C:\\"), "");
         assert_eq!(path_extension("C:\\x.y\\file.EXE"), ".EXE");
         assert_eq!(path_extension("C:\\x.y\\file"), "");
+    }
+
+    #[test]
+    fn volume_roots() {
+        let root = r"\\?\Volume{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}\";
+        assert_eq!(volume_root_len(root), Some(root.len()));
+        assert_eq!(volume_root_len(&root[..root.len() - 1]), Some(root.len()));
+        assert_eq!(volume_root_len(r"\\?\volume{x}\EFI\Boot"), Some(14));
+        assert_eq!(volume_root_len(r"\\?\Volume{x}y"), None);
+        assert_eq!(volume_root_len(r"C:\Volume{x}\"), None);
+        let efi = format!(r"{}EFI", root);
+        let boot = format!(r"{}EFI\Microsoft\Boot", root);
+        assert_eq!(path_parent(&boot), format!(r"{}EFI\Microsoft", root));
+        assert_eq!(path_parent(&efi), root);
+        assert_eq!(path_parent(&format!(r"{}\", efi)), root);
+        assert_eq!(path_parent(root), "");
+        assert_eq!(path_parent(&root[..root.len() - 1]), "");
+        assert_eq!(path_combine(root, "EFI"), efi);
+        assert!(is_under(&boot, root));
+        assert!(!is_under(r"\\?\Volume{c12a7328-f81f-11d2-ba4b-00a0c93ec93c}\EFI", root));
+        assert_eq!(path_file_name(&efi), "EFI");
     }
 }

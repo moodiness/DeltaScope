@@ -899,8 +899,7 @@ fn from_records(header: SnapshotHeader, dirs: Vec<DirRecord>, keys: Vec<RegKeyRe
                     RegValue::from_data("Count".into(), 4, &7u32.to_le_bytes()),
                     RegValue::from_data("Big".into(), 3, &[0u8; 4000]),
                 ],
-                denied: false,
-                mtime: 0,
+                ..Default::default()
             },
             RegKeyRecord { path: r"HKLM\SYSTEM".into(), ..Default::default() },
         ];

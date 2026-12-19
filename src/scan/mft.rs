@@ -78,7 +78,7 @@ const R_STREAMS: u8 = 8;
 /// Compressed by WOF.
 const R_WOF: u8 = 16;
 
-/// What is kept of one file record (32 bytes, one per record of the volume).
+/// What is kept of one file record (40 bytes, one per record of the volume).
 #[derive(Clone, Copy, Default, Debug)]
 struct Rec {
     /// Size of the unnamed $DATA stream.
@@ -87,6 +87,8 @@ struct Rec {
     ctime: u64,
     /// $STANDARD_INFORMATION file attributes.
     attr: u32,
+    /// $STANDARD_INFORMATION security ID (NTFS 3.0 and later; 0 before).
+    sec: u32,
     seq: u16,
     flags: u8,
 }
@@ -317,6 +319,8 @@ fn parse_record(b: &mut [u8], recno: u32, rec: &mut Rec, out: &mut ChunkOut) {
                     rec.ctime = le64(v, 0).unwrap_or(0);
                     rec.mtime = le64(v, 8).unwrap_or(0);
                     rec.attr = le32(v, 0x20).unwrap_or(0);
+                    // The NTFS 1.2 attribute ends at 0x30, before the owner and security IDs
+                    rec.sec = if v.len() >= 0x38 { le32(v, 0x34).unwrap_or(0) } else { 0 };
                 }
             }
             AT_FILE_NAME => {
@@ -1270,9 +1274,9 @@ impl MftVolume {
             }
             ScanProgress::add(&progress.dirs, 1);
             let own = &self.recs[r as usize];
-            let (attr, ctime, mtime, id) = (dir_attributes(own.attr), own.ctime, own.mtime, file_id(r, own.seq));
+            let (attr, ctime, mtime, id, sec) = (dir_attributes(own.attr), own.ctime, own.mtime, file_id(r, own.seq), own.sec);
             if r != root && own.is_reparse() {
-                sink(DirRecord { path, reparse: true, attr, ctime, mtime, id, ..Default::default() });
+                sink(DirRecord { path, reparse: true, attr, ctime, mtime, id, sec, ..Default::default() });
                 continue;
             }
             files.clear();
@@ -1310,11 +1314,12 @@ impl MftVolume {
                         streams: self.streams_of(l.child),
                         id: file_id(l.child, rec.seq),
                         backdated: l.backdated,
+                        sec: rec.sec,
                     }
                 })
                 .collect();
             ScanProgress::add(&progress.files, entries.len() as u64);
-            sink(DirRecord { path, denied: false, reparse: false, files: entries, attr, ctime, mtime, id });
+            sink(DirRecord { path, denied: false, reparse: false, files: entries, attr, ctime, mtime, id, sec });
         }
     }
 }
@@ -1406,12 +1411,18 @@ mod tests {
     }
 
     pub(super) fn std_info(ctime: u64, mtime: u64, attr: u32) -> Vec<u8> {
+        std_info_sec(ctime, mtime, attr, 0)
+    }
+
+    /// $STANDARD_INFORMATION of NTFS 3.0 and later (72 bytes) with a security ID.
+    pub(super) fn std_info_sec(ctime: u64, mtime: u64, attr: u32, sec: u32) -> Vec<u8> {
         let mut v = vec![0u8; 72];
         put64(&mut v, 0, ctime);
         put64(&mut v, 8, mtime);
         put64(&mut v, 0x10, mtime);
         put64(&mut v, 0x18, mtime);
         put32(&mut v, 0x20, attr);
+        put32(&mut v, 0x34, sec);
         resident(AT_STANDARD_INFORMATION, "", &v)
     }
 
@@ -1550,7 +1561,7 @@ mod tests {
         let rs = 1024;
         let runlist = encode_runs(&[(0x10, Some(0x100)), (5, Some(0xF0)), (3, None)]);
         let attrs = vec![
-            std_info(111, 222, 0x20),
+            std_info_sec(111, 222, 0x20, 0x1F3),
             file_name(mref(5, 5), "B~1.TXT", NS_DOS),
             file_name(mref(5, 5), "Bericht über 2026.txt", 1),
             file_name(mref(40, 3), "hardlink.txt", 0),
@@ -1568,7 +1579,14 @@ mod tests {
         assert_eq!(out.torn, 0);
         assert_eq!(out.misplaced, 0);
         assert!(rec.is_base() && !rec.is_dir());
-        assert_eq!((rec.ctime, rec.mtime, rec.attr, rec.seq, rec.size), (111, 222, 0x20, 9, 70_000));
+        assert_eq!((rec.ctime, rec.mtime, rec.attr, rec.seq, rec.size, rec.sec), (111, 222, 0x20, 9, 70_000, 0x1F3));
+        // NTFS 1.2 volumes: a 48-byte $STANDARD_INFORMATION, no security ID
+        let mut short = vec![0u8; 0x30];
+        short[..8].copy_from_slice(&5u64.to_le_bytes());
+        let mut b12 = record(46, 1, FRH_IN_USE, 0, &[resident(AT_STANDARD_INFORMATION, "", &short), file_name(mref(5, 5), "old.txt", 1)], rs);
+        let mut old = Rec::default();
+        parse_record(&mut b12, 46, &mut old, &mut ChunkOut::default());
+        assert_eq!((old.ctime, old.sec), (5, 0));
         let names: Vec<(&str, u32, u16)> = out
             .links
             .iter()
@@ -1655,13 +1673,13 @@ mod tests {
         };
         recs[5] = record(5, 5, dir, 0, &[std_info(1, 1, 6), file_name(mref(5, 5), ".", 3)], rs);
         recs[11] = record(11, 11, dir, 0, &[std_info(1, 1, 6), file_name(mref(5, 5), "$Extend", 3)], rs);
-        recs[16] = record(16, 1, dir, 0, &[std_info(1, 1, 0x10), file_name(mref(5, 5), "Windows", 1)], rs);
+        recs[16] = record(16, 1, dir, 0, &[std_info_sec(1, 1, 0x10, 0x113), file_name(mref(5, 5), "Windows", 1)], rs);
         if with_attribute_list {
             let second = encode_runs(&[(len_b, Some(lcn_b))]);
             recs[17] = record(17, 1, FRH_IN_USE, mref(0, 1), &[nonresident(AT_DATA, "", len_a, clusters - 1, &second, 0)], rs);
         }
         recs[18] = record(18, 2, FRH_IN_USE, 0, &[
-            std_info(100, 200, 0x20),
+            std_info_sec(100, 200, 0x20, 0x2A7),
             file_name(mref(5, 5), "B~1.TXT", NS_DOS),
             file_name(mref(5, 5), "b.txt", 1),
             resident(AT_DATA, "", &[1; 10]),
@@ -1769,7 +1787,8 @@ mod tests {
             let a = &recs[0].files[0];
             assert_eq!((a.size, a.ctime, a.mtime, a.attr), (123_456, 300, 400, ATTR_NORMAL));
             assert_eq!(a.streams, vec![("Zone.Identifier".to_string(), 26)]);
-            assert_eq!((recs[0].files[1].size, recs[0].files[1].attr), (10, 0x20));
+            assert_eq!((recs[0].files[1].size, recs[0].files[1].attr, recs[0].files[1].sec), (10, 0x20, 0x2A7));
+            assert_eq!((recs[0].files[0].sec, recs[3].sec), (0, 0x113));
             assert_eq!((recs[3].files[0].size, recs[3].files[0].mtime), (999, 800));
             assert_eq!(recs[3].files[1].mtime, recs[4].files[0].mtime);
 

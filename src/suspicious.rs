@@ -268,6 +268,58 @@ pub fn backdated(dir: &str, f: &FileEntry, siblings: &[FileEntry]) -> Option<Con
     )))
 }
 
+/// A creation date moved back by less than this is not counted (seconds).
+const MIN_SET_BACK: u64 = 60;
+
+/// How far, in seconds, the creation date of a file present in both snapshots was set back: its
+/// creation date moved back, or, when both snapshots read files the same way (`same_method`: the
+/// master file table both times), the date shown got further behind the creation of its name.
+/// None when it was not, or by less than a minute.
+pub fn set_back(a: &FileEntry, b: &FileEntry, same_method: bool) -> Option<u64> {
+    let moved = if a.ctime != 0 && b.ctime != 0 && b.ctime < a.ctime { (a.ctime - b.ctime) / TICKS } else { 0 };
+    let grew = if same_method { b.backdated.saturating_sub(a.backdated) as u64 } else { 0 };
+    Some(moved.max(grew)).filter(|&s| s >= MIN_SET_BACK)
+}
+
+/// A program, script or driver present in both snapshots whose creation date was set back by
+/// `by` seconds (see `set_back`): a way to make a changed program look as old as the files around
+/// it. Windows Update replaces its own files by others whose dates were set back: a file of the
+/// Windows folders replaced by another one (another NTFS file ID) is left out.
+pub fn forged_dates(dir: &str, a: &FileEntry, b: &FileEntry, by: u64) -> Option<Concern> {
+    if !rules::is_executable(&b.name) {
+        return None;
+    }
+    let replaced = a.id != 0 && b.id != 0 && a.id != b.id;
+    if replaced && (places().windows.is_match(dir) || rules::is_under_windows(dir)) {
+        return None;
+    }
+    let dates = if a.ctime != b.ctime {
+        format!("created {} → {}", text::filetime(a.ctime), text::filetime(b.ctime))
+    } else {
+        match named_time(b) {
+            Some(t) => format!("created {}, but its name appeared in the folder on {}", text::filetime(b.ctime), text::filetime(t)),
+            None => format!("created {}", text::filetime(b.ctime)),
+        }
+    };
+    Some(strong(format!(
+        "{} {} between the two snapshots while it stayed in its folder ({}): a way to make a changed program look old",
+        BACKDATED,
+        span(by),
+        dates
+    )))
+}
+
+/// A duration in seconds as shown: "400 days", "5 hours", "12 minutes", "none".
+pub fn span(secs: u64) -> String {
+    match secs {
+        0 => "none".into(),
+        s if s >= DAY as u64 => text::plural(s / DAY as u64, "day"),
+        s if s >= 3_600 => text::plural(s / 3_600, "hour"),
+        s if s >= 60 => text::plural(s / 60, "minute"),
+        s => text::plural(s, "second"),
+    }
+}
+
 /// A program, outside the Windows folders (Windows Update sets back the dates of its files).
 fn program_outside_windows(dir: &str, name: &str) -> bool {
     let program = rules::is_signable(name) || ext_in(path_extension(name), PROGRAM_EXT);

@@ -16,6 +16,7 @@ mod json;
 mod loldrivers;
 mod model;
 mod monitor;
+mod perms;
 mod program_filter;
 mod programs;
 mod record;

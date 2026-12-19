@@ -195,7 +195,11 @@ fn new_snapshot(app: &mut App, ui: &mut egui::Ui) {
     ui.checkbox(&mut s.signatures, "Check digital signatures when comparing")
         .on_hover_text("New and modified executables, DLLs and drivers: publisher, validity, version, SHA-256, where they were downloaded from.");
     if win::is_admin() {
-        ui.checkbox(&mut s.prefer_mft, "Read the NTFS master file table (fastest)");
+        ui.checkbox(&mut s.prefer_mft, "Read the NTFS master file table (fastest)")
+            .on_hover_text("Also records each file's permissions and how far its creation date was set back.");
+        ui.checkbox(&mut s.efi, "Read the EFI system partition").on_hover_text(
+            "The hidden partition, without a drive letter, where the PC finds the programs that start Windows (\\EFI\\Microsoft\\Boot\\bootmgfw.efi): bootkits write there.",
+        );
         ui.checkbox(&mut s.shadow_copies, "Keep a shadow copy of the drive with each snapshot").on_hover_text(
             "Windows keeps a copy of the drive as it was (like a restore point), using free space on it. Deleted and changed files can then be brought back by the undo script, not only those in the Recycle Bin. The copy is deleted with its snapshot, or by Windows when it needs the space.",
         );
@@ -440,7 +444,7 @@ fn saved(app: &mut App, ui: &mut egui::Ui) {
                         let mut notes = Vec::new();
                         notes.push(if h.admin { "administrator" } else { "standard user" }.to_string());
                         if h.has_files {
-                            notes.push(h.file_roots.join(" "));
+                            notes.push(h.roots_text(" "));
                         }
                         if !h.machine.eq_ignore_ascii_case(&win::computer_name()) {
                             notes.push(format!("from {}", h.machine));

@@ -453,14 +453,15 @@ fn user_rights() -> Vec<SysItem> {
 // ---- Audit policy --------------------------------------------------------------------------
 
 /// Enables a privilege of the process token while it lives, then puts it back as it was.
-/// Administrators hold SeSecurityPrivilege, which reading the audit policy needs, disabled.
-struct EnabledPrivilege {
+/// Administrators hold SeSecurityPrivilege, which reading the audit policy needs, and
+/// SeBackupPrivilege, which opens any file, disabled.
+pub(crate) struct EnabledPrivilege {
     token: Handle,
     previous: TOKEN_PRIVILEGES,
 }
 
 impl EnabledPrivilege {
-    fn new(name: &str) -> Option<EnabledPrivilege> {
+    pub(crate) fn new(name: &str) -> Option<EnabledPrivilege> {
         unsafe {
             let mut token: HANDLE = std::ptr::null_mut();
             if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) == 0 {

@@ -300,6 +300,8 @@ fn json_header(s: &mut String, h: &SnapshotHeader) {
     s.push_str(json_bool(h.has_system));
     s.push_str(",\"fileRoots\":");
     json_list(s, &h.file_roots);
+    s.push_str(",\"efiSystemPartition\":");
+    json_str(s, &h.efi_root);
     s.push_str(",\"registryRoots\":");
     json_list(s, &h.reg_roots);
     let _ = write!(

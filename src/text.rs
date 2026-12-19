@@ -209,7 +209,7 @@ pub fn details(c: &Change, max_children: usize) -> String {
         s.push('\n');
     }
 
-    if c.category == "registry" && !c.is_dir {
+    if c.category == "registry" && !c.is_dir && c.value_name.is_some() {
         if let Some(v) = c.new_value.as_ref().or(c.old_value.as_ref()) {
             s.push_str(&format!(
                 "Value: {}  ({})\n",

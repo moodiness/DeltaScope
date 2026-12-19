@@ -216,7 +216,7 @@ pub fn run(a_root: &str, b_root: &str, content: bool, p: &ScanProgress) -> Resul
 
     // Folders and files found under another name or in another folder (same contents)
     let mut n = 0;
-    moves.resolve(&mut out, 0, false, p, &mut n)?;
+    moves.resolve(&mut out, 0, Default::default(), p, &mut n)?;
 
     if content && !pairs.is_empty() {
         let total: u64 = pairs.iter().map(|x| x.size).sum();
