@@ -4,6 +4,15 @@ Sees everything that changes on a Windows PC: files, registry, drivers, services
 DLLs, ports, certificates and more. Portable, no installation: `DeltaScope.exe` opens the window,
 `DeltaScope-cli.exe` runs the same commands in a terminal or a script.
 
+## Download
+
+The latest version is on [the releases page](https://github.com/moodiness/DeltaScope/releases/latest).
+Download `DeltaScope-<version>-windows-x64.zip` (Windows 10 or 11, 64-bit), extract it anywhere
+and start `DeltaScope.exe`, or `DeltaScope-cli.exe` from a terminal: there is nothing to install.
+`SHA256SUMS`, next to the zip, gives its SHA-256, which `Get-FileHash` shows in PowerShell. The
+programs are not signed: the first time, Windows SmartScreen may say that it protected the PC;
+"More info", then "Run anyway", starts them.
+
 ## What it does
 
 - **Snapshots** of the whole PC, compared later with another snapshot or with the current state.
