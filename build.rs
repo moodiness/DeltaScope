@@ -1,6 +1,8 @@
-// Embeds into the executables (DeltaScope.exe and DeltaScope-cli.exe):
-// - app.manifest (DPI awareness, long paths, Windows 10/11 compatibility);
-// - an icon and version information, when the Windows SDK resource compiler (rc.exe) is found.
+// Embeds into the executables (DeltaScope.exe, DeltaScope-cli.exe and the test runners):
+// - app.manifest (DPI awareness, long paths, Windows 10/11 compatibility), with the version of
+//   Cargo.toml in place of @VERSION@;
+// - into the programs, an icon and version information, when the Windows SDK resource compiler
+//   (rc.exe) is found.
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,12 +15,18 @@ fn main() {
     if !target.contains("windows-msvc") {
         return;
     }
-    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("app.manifest");
-    println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
-    println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}", manifest.display());
-    println!("cargo:rustc-link-arg-bins=/MANIFESTUAC:NO");
-
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let source = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("app.manifest");
+    let text = fs::read_to_string(&source).expect("cannot read app.manifest");
+    assert!(text.contains("@VERSION@"), "app.manifest: its version must be @VERSION@, which build.rs replaces");
+    let (a, b, c) = version();
+    let manifest = out.join("app.manifest");
+    fs::write(&manifest, text.replace("@VERSION@", &format!("{}.{}.{}.0", a, b, c))).expect("cannot write the manifest");
+    // The tests run with the manifest of the programs
+    println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+    println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
+    println!("cargo:rustc-link-arg=/MANIFESTUAC:NO");
+
     let programs = [
         ("DeltaScope", "DeltaScope - sees everything that changes on Windows"),
         ("DeltaScope-cli", "DeltaScope console version - sees everything that changes on Windows"),
@@ -29,6 +37,12 @@ fn main() {
             Err(e) => println!("cargo:warning=No icon or version information embedded in {}: {}", bin, e),
         }
     }
+}
+
+/// The version of Cargo.toml: (major, minor, patch).
+fn version() -> (u32, u32, u32) {
+    let v: Vec<u32> = env::var("CARGO_PKG_VERSION").unwrap().split('.').filter_map(|p| p.parse().ok()).collect();
+    (v.first().copied().unwrap_or(0), v.get(1).copied().unwrap_or(0), v.get(2).copied().unwrap_or(0))
 }
 
 /// The newest x64 rc.exe of the Windows 10/11 SDK.
@@ -51,8 +65,7 @@ fn resources(out: &Path, bin: &str, description: &str) -> Result<PathBuf, String
     let rc = find_rc().ok_or("rc.exe not found")?;
     let ico = out.join("app.ico");
     fs::write(&ico, icon_file(&[16, 20, 24, 32, 40, 48, 64, 128, 256])).map_err(|e| e.to_string())?;
-    let v: Vec<u32> = env::var("CARGO_PKG_VERSION").unwrap().split('.').filter_map(|p| p.parse().ok()).collect();
-    let (a, b, c) = (v.first().copied().unwrap_or(0), v.get(1).copied().unwrap_or(0), v.get(2).copied().unwrap_or(0));
+    let (a, b, c) = version();
     let script = format!(
         r#"1 ICON "{ico}"
 1 VERSIONINFO
