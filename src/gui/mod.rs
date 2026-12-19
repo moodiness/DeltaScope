@@ -51,6 +51,16 @@ pub fn run(open: Option<String>) {
     }
 }
 
+const RESTART_AS_ADMIN: &str = "Restart as administrator";
+const RESTART_AS_ADMIN_HOVER: &str = "Reads protected folders and registry keys, and reads files much faster (NTFS master file table).";
+
+/// The width of a button with this text in a row, with the space after it.
+fn button_width(ui: &egui::Ui, text: &str) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, Color32::PLACEHOLDER);
+    galley.size().x + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x
+}
+
 fn window_title() -> String {
     format!("DeltaScope {}{}", env!("CARGO_PKG_VERSION"), if win::is_admin() { " (Administrator)" } else { "" })
 }
@@ -720,43 +730,66 @@ impl App {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Data folder").on_hover_text(settings::data_dir().display().to_string()).clicked() {
-                        if let Err(e) = open_file(&settings::data_dir().to_string_lossy()) {
-                            self.error(e);
-                        }
-                    }
-                    if ui
-                        .button("Alert rules")
-                        .on_hover_text("Your own alert rules (a text file): the changes in the folders, files and registry keys you list there are points of interest, notified by the background watch")
-                        .clicked()
-                    {
-                        let _ = settings::load_alert_patterns();
-                        if let Err(e) = shell_open("open", "notepad.exe", &format!("\"{}\"", settings::alert_file().display())) {
-                            self.error(e);
-                        }
-                    }
-                    if ui.button("Noise rules").on_hover_text("Your own noise rules (a text file)").clicked() {
-                        let _ = settings::load_noise_patterns();
-                        if let Err(e) = shell_open("open", "notepad.exe", &format!("\"{}\"", settings::noise_file().display())) {
-                            self.error(e);
-                        }
-                    }
-                    if win::is_admin() {
-                        ui.label(RichText::new("Administrator").color(Color32::from_rgb(87, 201, 110)));
-                    } else if ui
-                        .button("Restart as administrator")
-                        .on_hover_text("Reads protected folders and registry keys, and reads files much faster (NTFS master file table).")
-                        .clicked()
-                    {
-                        match restart_as_admin() {
-                            Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
-                            Err(_) => self.info("Restart cancelled."),
+                    // The tabs come first: where the window is too narrow for the administrator
+                    // state beside them, the title bar tells it, and the menu has the restart
+                    let admin = win::is_admin();
+                    let state = if admin { "Administrator" } else { RESTART_AS_ADMIN };
+                    let beside = button_width(ui, "☰") + button_width(ui, state) <= ui.available_width();
+                    ui.menu_button("☰", |ui| self.menu(ui, !beside && !admin)).response.on_hover_text("Noise rules, alert rules, data folder");
+                    if beside {
+                        if admin {
+                            ui.label(RichText::new(state).color(Color32::from_rgb(87, 201, 110)));
+                        } else if ui.button(state).on_hover_text(RESTART_AS_ADMIN_HOVER).clicked() {
+                            self.restart_elevated(ui.ctx());
                         }
                     }
                 });
             });
             ui.add_space(4.0);
         });
+    }
+
+    /// The menu of the top bar. `restart`: with "Restart as administrator", the bar having no room
+    /// for it.
+    fn menu(&mut self, ui: &mut egui::Ui, restart: bool) {
+        if ui.button("Noise rules").on_hover_text("Your own noise rules (a text file)").clicked() {
+            ui.close();
+            let _ = settings::load_noise_patterns();
+            if let Err(e) = shell_open("open", "notepad.exe", &format!("\"{}\"", settings::noise_file().display())) {
+                self.error(e);
+            }
+        }
+        if ui
+            .button("Alert rules")
+            .on_hover_text("Your own alert rules (a text file): the changes in the folders, files and registry keys you list there are points of interest, notified by the background watch")
+            .clicked()
+        {
+            ui.close();
+            let _ = settings::load_alert_patterns();
+            if let Err(e) = shell_open("open", "notepad.exe", &format!("\"{}\"", settings::alert_file().display())) {
+                self.error(e);
+            }
+        }
+        if ui.button("Data folder").on_hover_text(settings::data_dir().display().to_string()).clicked() {
+            ui.close();
+            if let Err(e) = open_file(&settings::data_dir().to_string_lossy()) {
+                self.error(e);
+            }
+        }
+        if restart {
+            ui.separator();
+            if ui.button(RESTART_AS_ADMIN).on_hover_text(RESTART_AS_ADMIN_HOVER).clicked() {
+                ui.close();
+                self.restart_elevated(ui.ctx());
+            }
+        }
+    }
+
+    fn restart_elevated(&mut self, ctx: &egui::Context) {
+        match restart_as_admin() {
+            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(_) => self.info("Restart cancelled."),
+        }
     }
 
     fn toast_bar(&mut self, ui: &mut egui::Ui) {

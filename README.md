@@ -125,11 +125,11 @@ protected the PC; "More info", then "Run anyway", starts them.
   question: end one of its processes, or block it in Windows Firewall (as administrator: two rules,
   in and out, named "DeltaScope: block ..." in the group "DeltaScope"; "Remove the firewall block"
   deletes them). The processes Windows cannot run without, and DeltaScope itself, are never ended.
-- **Your own alert rules** ("Alert rules", `alert-rules.txt`): one folder, file or registry key per
-  line, with `*`, `**` and `?` as for the noise rules. A change that matches one is a point of
-  interest, named after the rule, in comparisons and the live monitor, and the background watch
-  notifies it, even with "Notify points of interest" off. The rules apply a few seconds after the
-  file is saved.
+- **Your own alert rules** ("Alert rules" in the ☰ menu, `alert-rules.txt`): one folder, file or
+  registry key per line, with `*`, `**` and `?` as for the noise rules. A change that matches one
+  is a point of interest, named after the rule, in comparisons and the live monitor, and the
+  background watch notifies it, even with "Notify points of interest" off. The rules apply a few
+  seconds after the file is saved.
 - **Hidden changes**: a file whose contents changed while its size and modification date stayed the
   same (a way to hide a change) is found through the NTFS change journal of its drive, without
   administrator rights, and so is a file replaced by another one with the same size and date.
@@ -239,7 +239,7 @@ protected the PC; "More info", then "Run anyway", starts them.
   and Windows catalogs, offline), with publisher, version, SHA-256 and the address a file was
   downloaded from.
 - **Noise filtering**: caches, logs, telemetry and indexes are classified as noise and hidden on
-  request. Add your own rules in `custom-noise-rules.txt`.
+  request. Add your own rules in `custom-noise-rules.txt` ("Noise rules" in the ☰ menu).
 - **Reports**: interactive HTML, CSV, JSON. **Undo script**: PowerShell that reverts the changes
   shown: it removes what was added, puts back registry values, moves renamed and moved files and
   folders back, restores folder attributes, creates deleted empty folders again, disables local
@@ -353,7 +353,8 @@ Snapshots, settings, noise rules, alert rules, `error.log`, the `.reg` files of 
 (`Registry backups`), the background logs and network history (`Background log`) and the plan of
 the live monitor's registry watches (`registry-watch-plan.tsv`, and
 `registry-watch-plan-admin.tsv` as administrator: the keys it watches, made again every week) are
-kept next to the executable when that folder is writable, otherwise in `Documents\DeltaScope`.
+kept next to the executable when that folder is writable, otherwise in `Documents\DeltaScope`:
+"Data folder", in the ☰ menu, opens it.
 
 Before giving a snapshot to someone: besides the names of the files and registry keys, it holds
 the commands typed in PowerShell and the Run box, the files opened recently and the devices
