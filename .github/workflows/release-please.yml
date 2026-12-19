@@ -26,10 +26,14 @@ jobs:
       - id: release
         uses: googleapis/release-please-action@v5
 
-      # A tag made with the workflow's token starts no workflow by itself: start the build on it
-      - name: Build the release
+      # Named "DeltaScope v1.2.3" like the releases of tags pushed by hand (Release Please names
+      # them "v1.2.3"). A tag made with the workflow's token starts no workflow by itself: start
+      # the build on it.
+      - name: Name and build the release
         if: steps.release.outputs.release_created == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.release.outputs.tag_name }}
-        run: gh workflow run build.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"
+        run: |
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "DeltaScope $TAG"
+          gh workflow run build.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"
