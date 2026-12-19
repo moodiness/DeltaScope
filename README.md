@@ -1,0 +1,387 @@
+# DeltaScope
+
+Sees everything that changes on a Windows PC: files, registry, drivers, services, tasks, processes,
+DLLs, ports, certificates and more. Portable, no installation: `DeltaScope.exe` opens the window,
+`DeltaScope-cli.exe` runs the same commands in a terminal or a script.
+
+## What it does
+
+- **Snapshots** of the whole PC, compared later with another snapshot or with the current state.
+  - Files: every file of every fixed drive (or the folders you choose), hidden and system files
+    included, read by a parallel folder walk. As administrator the NTFS master file table is read
+    directly instead, which also gives the alternate data streams and the real creation dates.
+  - Registry: the whole registry, every key and value, each key once: HKCU (its classes
+    included), every hive of HKLM (SOFTWARE, SYSTEM, the driver database DRIVERS, HARDWARE, and the
+    boot configuration BCD00000000 as administrator) and the other profiles loaded in HKU (the
+    system account, the service accounts as administrator, other users signed in). SAM and
+    SECURITY, where password hashes and secrets are kept, are never read. HKCR and HKCC are views of
+    keys read there.
+  - System: services with every detail (program, DLL loaded by svchost, start mode and delayed
+    start, triggers, what Windows does when they fail and the program it then runs, dependencies,
+    privileges, protection, permissions), drivers and the drivers actually loaded in the kernel,
+    scheduled tasks, autostart entries, local accounts and groups (who is an administrator; never a
+    password), running processes and their DLLs, open ports, firewall rules, trusted certificates,
+    installed programs and Store apps, WMI subscriptions, antivirus exclusions, hosts file,
+    environment variables. The few services and drivers that Windows hides from standard users are
+    read from the registry, so that they are seen without administrator rights too.
+  - Group Policy: every setting saved by the Local Group Policy Editor (gpedit.msc), for the
+    computer, all users, administrators, non-administrators and single users, with the name of the
+    policy, the startup, shutdown, logon and logoff scripts, and the advanced audit policy set there
+    (readable without administrator rights).
+  - Security policy (secpol.msc, Security Settings in gpedit.msc): password and account lockout
+    policies, the security options by the names the editor gives them (User Account Control, LAN
+    Manager authentication level, anonymous access...), and as administrator the user rights and
+    the audit policy. Read through the Windows functions made for this, never from SAM or SECURITY:
+    no password or secret is ever read.
+  - What protects the PC: Secure Boot, memory integrity and the other virtualization-based
+    protections, LSA protection, the vulnerable driver blocklist, Smart App Control, BitLocker, the
+    antivirus and firewall in use and their state, Defender's real-time and tamper protection,
+    SmartScreen. The network settings: proxies, DNS servers per adapter, DNS policy rules, DNS over
+    HTTPS, shared folders. The installed Windows updates. The event logs (on or off, size, when each
+    one was last cleared), the shadow copies of the drives and the space they may use, and the
+    browser extensions (Chromium browsers and Firefox) with where each one comes from.
+  - Autostart entries in most of the places Autoruns looks: Explorer shell extensions and shell
+    service objects, Browser Helper Objects, Active Setup, per-user COM objects (COM hijacking),
+    Winsock providers, print monitors, LSA and credential providers, Office add-ins, file type
+    hijacks, debuggers, codecs, KnownDLLs and more, each with the module it loads and its signature.
+  - What was done on the PC: the commands typed in PowerShell and in the Run box, and the files
+    opened recently (Office, the Recent items of Explorer, the jump lists of the taskbar and the
+    Start menu), with the drive each file was on (a removable drive by its label and serial
+    number). The devices connected now or before (USB keys and disks, phones, keyboards, monitors,
+    printers...), with when each was first plugged in, last plugged in and last removed. The BITS
+    jobs: the downloads Windows runs in the background, and the program a job starts when its
+    transfer ends, a discreet way to run a program again and again. As administrator, the files
+    opened and the BITS jobs of every account.
+  - The programs that ran and the important events of the logs (see below), and the digital
+    signature, hashes, version and download address of every program the system items start or
+    load, as the PC judged them: a snapshot can be checked on any other PC.
+- **Programs run**: the traces Windows keeps of the programs that ran. Prefetch (the last 8 run
+  times and the number of runs, as administrator), BAM/DAM (the last run of each program per
+  account, as administrator), UserAssist (programs started from Explorer, per account) and the
+  compatibility cache (ShimCache: programs that were on the PC, which Windows does not say ran).
+  A comparison shows the programs run since the first snapshot, and flags those run from a
+  temporary folder or a place where programs do not belong, and tools attackers often use
+  (mshta, certutil, bitsadmin, vssadmin, wbadmin, PsExec, ProcDump, Mimikatz, cmstp).
+- **Important events** of the event logs, the last 30 days: services installed, logs cleared,
+  scheduled tasks created, accounts created or added to powerful groups (Administrators, Backup
+  Operators, Remote Desktop Users...), Remote Desktop logons, failed logons (per day and account;
+  10 or more is flagged), Microsoft Defender detections, protections turned off and exclusions
+  added, and PowerShell scripts that show strong signs (AMSI bypass, Mimikatz, a download run at
+  once, code run in memory, hidden code). The Security log can only be read as administrator.
+- **Timeline**: what happened on a PC day by day, from one snapshot: files created and modified,
+  folders created, registry keys changed, programs run, important events, files opened, commands
+  typed, devices plugged in and removed, and BITS transfers ("Timeline" in "Browse snapshot",
+  `DeltaScope-cli timeline`).
+- **Suspicious files**, whatever changed: names that hide their real extension (right-to-left
+  characters, `invoice.pdf.exe`), programs in places where programs do not belong or named like a
+  Windows program somewhere else, hidden programs, programs hidden in alternate data streams, and
+  programs whose creation date was set back, to hide a new program among old ones: the master file
+  table keeps the date a file really appeared (as administrator), and a program is flagged when it
+  came on its own among older files of its folder. Installers and archives also set back the dates
+  of the files they write, but write many at once: on a PC with a million files, 3,700 had their
+  dates set back and 1 was flagged. `check` also lists them for a snapshot of files only.
+- **Files hidden from Windows** (as administrator): a rootkit hides its files by filtering what
+  Windows lists to programs, but the master file table, read straight from the disk, still has
+  them. A snapshot compares the two in the folders of the Windows drive where malware settles
+  (Windows and its drivers and tasks, the programs, ProgramData, and the AppData, Temp, Downloads
+  and Startup folders of every profile), and lists what only the disk shows.
+- **History of an item**: "History" on a change, a file, a folder, a registry key or value shows
+  what it was in each saved snapshot of the PC and what changed from one to the next
+  (`DeltaScope-cli history`). About 0.1 s for six snapshots.
+- **What changed in a text file**: "Show the changes" on a modified file shows the lines removed and
+  added, with their numbers, against an earlier version kept by the live monitor or found in a
+  shadow copy: UTF-8, UTF-16 and ANSI files, files up to 16 MB. "Copy as a diff" gives them as
+  `diff -u` writes them. `DeltaScope-cli diff` compares two files, `compare --diffs` prints the
+  lines changed in each modified text file that has an earlier version.
+- **Network activity per program** ("Network activity" in the live monitor, `DeltaScope-cli
+  network`): which programs talk to which hosts, as it happens. As administrator, every TCP and UDP
+  packet is counted per program and per host, sent and received, with the names each program looks
+  up and the addresses found, from the Windows kernel's event trace: even a connection of a few
+  milliseconds is seen. Without administrator rights, the TCP connections are read every 2
+  seconds: the programs and their hosts, without what they carry. Connections within the PC
+  (loopback) are shown on request. A recorded installation also says which hosts it talked to.
+- **Network history**: the background watch writes down each day which program talked to which
+  host and port, when first and last, how many times and, as administrator, how many bytes each
+  way (`Background log\Network 2026-12-18.csv`, 30 days kept). It notifies when a program uses the
+  network for the first time; the very first time it runs, it learns for 10 minutes what already
+  uses the network, without notifying. "Show" in "Network activity" picks a day, `DeltaScope-cli
+  network-log` prints one.
+- **Processes started** ("Processes started" in the live monitor): every process started while
+  watching, with its command line, the process that started it, when it started and ended, and its
+  signature. As administrator the kernel's event trace tells of each process as it starts, with its
+  command line, even of one that ends at once; otherwise the list of processes is read twice a
+  second.
+- **Acting on a program**, from "Processes started" and "Network activity", always after a
+  question: end one of its processes, or block it in Windows Firewall (as administrator: two rules,
+  in and out, named "DeltaScope: block ..." in the group "DeltaScope"; "Remove the firewall block"
+  deletes them). The processes Windows cannot run without, and DeltaScope itself, are never ended.
+- **Your own alert rules** ("Alert rules", `alert-rules.txt`): one folder, file or registry key per
+  line, with `*`, `**` and `?` as for the noise rules. A change that matches one is a point of
+  interest, named after the rule, in comparisons and the live monitor, and the background watch
+  notifies it, even with "Notify points of interest" off. The rules apply a few seconds after the
+  file is saved.
+- **Hidden changes**: a file whose contents changed while its size and modification date stayed the
+  same (a way to hide a change) is found through the NTFS change journal of its drive, without
+  administrator rights, and so is a file replaced by another one with the same size and date.
+  Files a program keeps open are read one by one, so their real size and date are compared.
+- **Which program did it** (as administrator): the live monitor and recordings name the program that
+  made each change, traced by the Windows kernel, with the program that started it. They can show
+  only the changes of chosen programs, or hide them: type them in "Filter by program" (a name such
+  as `setup` or `setup.exe`, `*` and `?` as wildcards, a folder or a process number; a minus sign
+  hides: `-svchost.exe`), or right-click a change. Reports then say which programs were kept.
+- **Recording an installation**: "Record an installation" (or `DeltaScope-cli record setup.exe`)
+  takes a snapshot, runs the program, waits for it and every program it starts, takes another
+  snapshot and shows what changed. As administrator, changes made meanwhile by other programs are
+  set apart.
+- **Bringing deleted files back**: a comparison says where a deleted or changed file can be found
+  again: in the Recycle Bin, in a shadow copy of its drive (restore points, as administrator), in
+  the shadow copy DeltaScope can keep with each snapshot (an option, as administrator), or in a copy
+  kept by the live monitor. "Bring back" puts it back, never over a file that is there again, and
+  so does the undo script.
+- **Copies of new files**: the live monitor copies each new file (not noise), and each new program or
+  script anywhere, as soon as nothing writes to it any more, and every version of the files you
+  list in "Files to always keep". A program that deletes what it dropped cannot take it away. Copies
+  end in `.kept` so that they cannot run by mistake, and are kept 7 days, 2 GB at most.
+- **Known vulnerable and malicious drivers**: the security check, comparisons and the live monitor
+  flag drivers, loaded kernel modules and `.sys` files whose SHA-256 or Authenticode hash is in the
+  LOLDrivers list. The list is built in; `DeltaScope-cli update-driver-list` or the Update button
+  downloads the latest one, and that is the only time DeltaScope goes online.
+- **Watching in the background**, from an icon in the notification area: a log of the changes per
+  day (30 days kept), copies of new files, a notification for each point of interest, and a
+  snapshot each day (the last 7 kept). It can start with Windows (an option, for your account only).
+- **Renames and moves**: a file or folder that was renamed or moved is one change ("Renamed from",
+  "Moved from"), not a deletion plus an addition, empty folders included; a moved folder also lists
+  what changed inside it. On NTFS, files and folders are followed by their file ID, which a rename
+  or a move on the same drive keeps; elsewhere, and when comparing two folders, by name, size and
+  date. Changes of folder attributes (hidden, read-only, system) are shown too. A renamed local
+  account is recognized by its SID.
+- **Opening a snapshot on its own**, without comparing it, for example one taken on a friend's PC:
+  "Open" in the Snapshots tab, "Open a snapshot file...", a `.dsnap` file dropped on the window, or
+  `DeltaScope.exe "file.dsnap"`. The "Browse snapshot" tab shows its system items with the
+  security check below (what deserves a look), its folders and files (size, dates, attributes,
+  alternate data streams, what each folder holds) and its registry keys and values, with an
+  address bar that also takes Registry Editor's addresses and a search by name, with `*` and `?`
+  as wildcards (`*.sys`), in the values' data too. A snapshot keeps the data of values up to 1 KB;
+  larger ones only by a hash. About half a second for a snapshot of a million files. A snapshot
+  from another PC is read as it is. It keeps the digital signatures and hashes of the
+  programs its system items start or load, checked against the list of known vulnerable drivers
+  too; the other files of that PC cannot be checked, and nothing can be opened in Explorer or
+  Registry Editor. Columns are widened by dragging their borders. Several lines can be selected
+  (Ctrl+click, Shift+click, Shift+arrows, Ctrl+A) to copy their paths or, in a snapshot of this PC,
+  to delete them (below).
+- **Deleting from this PC**: in a snapshot of this PC, the files, folders, registry keys and values
+  selected can be deleted ("Delete from this PC...", or the Delete key), after a question that says
+  what will go, what is no longer there and what changed since the snapshot. Files and folders go
+  to the Recycle Bin. Registry keys and values are first saved in a `.reg` file in `Registry
+  backups` (open it to put them back). What Windows needs is refused: drives and hives, the folders
+  and keys Windows cannot run without (System32\drivers, config, DriverStore, WinSxS, the keys of
+  the services, the Run keys, Winlogon, CLSID...; what is in them can be deleted), the main
+  folders of the profiles, DeltaScope and its data. A snapshot of another account cannot touch
+  that account's HKCU.
+- **Security check** of the PC as it is now, without a snapshot: everything that starts with Windows
+  (autostart entries, services, drivers, scheduled tasks, WMI subscriptions), the drivers loaded in
+  the kernel and the running programs and DLLs, with their signatures. It flags what deserves a
+  look: program hijacks (Image File Execution Options, SilentProcessExit), AppInit and AppCert DLLs,
+  a replaced Windows shell, unsigned programs started by Windows, unsigned drivers in the kernel,
+  programs started from folders anyone can write to, encoded PowerShell commands, disabled
+  protections (Defender, firewall, Security Center, Windows Update), antivirus exclusions, the
+  Guest or built-in Administrator account enabled, services that accounts other than
+  administrators can reconfigure, services and drivers that Windows hides even from administrators
+  (a way to hide one), programs run when a service fails, service DLLs in folders anyone can write
+  to, Group Policy scripts, passwords stored with reversible encryption, powerful rights granted to
+  every user or directly to a user account, User Account Control turned off, LM or NTLMv1
+  authentication, anonymous access to accounts, shares and named pipes...
+- **Live monitor**: the same, as it happens. File changes on every drive (shown about 0.3 s after
+  they happen; a file saved three times in a row shows "changed 3 times"), registry keys and values
+  (about 0.15 s), processes, services, drivers, kernel drivers and ports (checked every 2 s), and
+  the other system items, such as DLLs, tasks, autostart entries and local accounts, every 15 s
+  (less often when reading them takes long). Files and programs are watched at once; the registry
+  needs a few seconds to read its starting point (about 4 s for 420,000 keys): from its second
+  start, it takes the plan of its watches from the last one instead of counting every key again.
+  With nothing changing it uses no CPU. A hive that Windows unloads and loads again (a user signing
+  out and in) is not reported as deleted and added: only what really changed in it is. A hive that
+  Windows loads after the start (HKLM\DRIVERS when it needs it, the profile of a user who signs in)
+  is watched from then on.
+- **Speed on recent processors**: on processors with performance and efficient cores (Intel since
+  the 12th generation), the window and the command line ask Windows not to slow them down: on the
+  efficient cores, reading the registry takes twice as long. The background watch leaves that to
+  Windows.
+- **Folder and backup comparison**, optionally byte by byte (finds damaged copies even when the
+  size and date are identical).
+- **Points of interest**: autostart locations, security settings, executables in system folders or
+  in folders writable without administrator rights, new drivers, certificates, antivirus
+  exclusions, boot options that weaken security (test signing, integrity checks off, debuggers,
+  safe mode, hypervisor off), new local accounts, accounts enabled or left without a password, new
+  members of the Administrators, Remote Desktop Users and other groups that control the PC, a
+  service that now loads another DLL, runs a program when it fails, lost its protection or can be
+  reconfigured by anyone, a service or driver now hidden even from administrators, security
+  services disabled, Group Policy settings that touch Defender, the firewall, User Account Control
+  or what starts automatically, a weaker password or lockout policy, a powerful user right given
+  to one more account, less auditing, a protection turned off, a proxy or DNS server set, a new
+  shared folder, an update uninstalled, an event log cleared or turned off, shadow copies deleted
+  or left without space, a browser extension forced by a policy or installed by another program, a
+  COM object or file type taken over, contents changed without changing the size and date, a known
+  vulnerable driver, a program run from a temporary folder, a log cleared, a service installed
+  that runs a script, Defender turned off or given an exclusion, a Remote Desktop logon, many
+  failed logons, a creation date set back, a name that hides its extension...
+- **Digital signatures** of new and modified executables, DLLs and drivers (embedded signatures
+  and Windows catalogs, offline), with publisher, version, SHA-256 and the address a file was
+  downloaded from.
+- **Noise filtering**: caches, logs, telemetry and indexes are classified as noise and hidden on
+  request. Add your own rules in `custom-noise-rules.txt`.
+- **Reports**: interactive HTML, CSV, JSON. **Undo script**: PowerShell that reverts the changes
+  shown: it removes what was added, puts back registry values, moves renamed and moved files and
+  folders back, restores folder attributes, creates deleted empty folders again, disables local
+  accounts that were added (without deleting them), puts group members back and the password,
+  lockout and audit policies (net accounts, auditpol). What cannot be scripted safely (Group
+  Policy settings, user rights) is listed to be done by hand. It only simulates unless run with
+  `-Apply`.
+
+## Command line
+
+```
+DeltaScope-cli snap "Before install"
+DeltaScope-cli snap "After install"
+DeltaScope-cli compare previous latest --html report.html
+DeltaScope-cli compare latest now
+DeltaScope-cli compare previous latest --diffs
+DeltaScope-cli folders D:\Photos E:\Backup\Photos --content
+DeltaScope-cli check --html security.html
+DeltaScope-cli check "Friend's PC.dsnap" --html friend.html
+DeltaScope-cli show "Friend's PC.dsnap"
+DeltaScope-cli show "Friend's PC.dsnap" "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+DeltaScope-cli show "Friend's PC.dsnap" C:\Windows\System32\drivers --find "*.sys" --sort size
+DeltaScope-cli timeline "Friend's PC.dsnap"
+DeltaScope-cli timeline "Friend's PC.dsnap" --day 2026-12-18 --only programs,events
+DeltaScope-cli timeline "Friend's PC.dsnap" --only opened,commands,devices,bits
+DeltaScope-cli history C:\Windows\System32\drivers\etc\hosts --changes
+DeltaScope-cli history Spooler --category services
+DeltaScope-cli diff "settings before.ini" settings.ini
+DeltaScope-cli network --duration 60
+DeltaScope-cli network-log --days
+DeltaScope-cli network-log 2026-12-18 --find chrome
+DeltaScope-cli monitor --log changes.csv
+DeltaScope-cli monitor --program setup.exe --program msiexec.exe
+DeltaScope-cli record "C:\Downloads\setup.exe"
+DeltaScope-cli snap "Before cleanup" --shadow-copy
+DeltaScope-cli update-driver-list
+DeltaScope-cli help
+```
+
+`show` lists what a snapshot holds without comparing it: with only the file, a summary; with a
+folder or a registry key, what is in it. `--find` searches below it by name (`*` and `?` as
+wildcards), `--in-data` in the values' data too; `--sort size|modified|created`; `--limit` (1000 by
+default). `check` followed by a snapshot runs the security check on its system items.
+
+`timeline` counts what happened each day; `--day` lists that day, newest first. `history` takes a
+file, a folder or a registry key (`--value` for one of its values, `--category services` and the
+like for a system item) and reads every saved snapshot of this PC. `network` prints each new host
+a program talks to, then, at Ctrl+C or after `--duration`, what each program sent and received
+(`--program` and `--hide-program` as for `monitor`, `--local` for the connections within the PC).
+`network-log` prints a day of the network history the background watch wrote (today by default):
+each program, busiest first, with its hosts, and the programs seen on the network for the first
+time that day. `--days` lists the days kept, `--find` keeps the programs and hosts that contain a
+text.
+
+`DeltaScope-cli.exe` is the console version: the terminal waits for each command and gets its exit
+code (0 success, 1 error, 2 bad arguments). In PowerShell, from its folder, type `.\DeltaScope-cli`.
+`DeltaScope.exe` accepts the same commands, but a terminal does not wait for it.
+
+Undo scripts only simulate unless run with `-Apply`. If PowerShell refuses to run scripts:
+`powershell -ExecutionPolicy Bypass -File "Undo changes.ps1"` (then the same with `-Apply`).
+
+## Administrator or not
+
+Without administrator rights everything works, but protected folders and registry keys are skipped
+and files are read with a parallel folder walk (about 1 s for a million files once Windows has them
+in cache). As administrator, NTFS drives are read straight from their master file table, which also
+lists alternate data streams (hidden data attached to files, such as the "downloaded from" mark).
+It takes about 2 s for a million files, whether Windows has them in cache or not, and gives the
+exact size and date of files kept open or with several names (hard links), which a folder walk can
+see out of date. So comparing a snapshot taken as administrator with one taken without shows those
+files as changed: compare snapshots taken the same way.
+
+Some registry hives can only be read as administrator (the boot configuration, the profiles of the
+service accounts), and Windows loads HKLM\DRIVERS only when it needs it and the profile of a user
+only while that user is signed in. A comparison only compares the parts of the registry that both
+snapshots read, and says which ones it left out. In the same way, the user rights and the audit
+policy can only be read as administrator: they are compared only when both snapshots have them.
+Windows also hides some scheduled tasks from standard users, and lets only administrators list the
+DLLs loaded by services and by programs run as administrator: a snapshot taken as administrator
+notes which ones the same user does not see without administrator rights, and a comparison with a
+snapshot taken without them leaves those out, and says how many. A snapshot taken as administrator
+by an earlier version has no such notes for the DLLs: a comparison then leaves out the DLLs that
+only it lists, and says so.
+
+Only administrators can see which program made each change, list and make shadow copies, and read
+the Security event log and whether LSA protection runs. Programs run: the Prefetch files and BAM
+can only be read as administrator; UserAssist and the compatibility cache are read either way.
+Windows writes no Prefetch files when the SysMain service is disabled, and no UserAssist entries
+when "Let Windows track app launches" is off: the snapshot says so.
+Network activity: as administrator every packet is counted and the names looked up are seen;
+otherwise the connections are read every 2 seconds (Windows lets only administrators read the DNS
+cache, so hosts are then shown by their address).
+Files hidden from Windows can only be looked for as administrator, since the disk is read
+directly, and only administrators can block a program in the firewall. Processes started: without
+administrator rights, a process that lives less than half a second can be missed, and the command
+lines of other accounts' processes cannot be read. The files opened and the BITS jobs of other
+accounts are read as administrator only. Windows keeps no Recent items when "Show recently opened
+items in Start, Jump Lists and File Explorer" is off: the snapshot says so.
+
+## Bringing files back and copies
+
+The Recycle Bin is read at each comparison, and so are the shadow copies as administrator. The
+shadow copy made with a snapshot (option "Keep a shadow copy of the drive with each snapshot") is
+deleted with the snapshot; Windows also deletes old shadow copies when it needs the space. The
+live monitor's copies are in `Kept files` (with `index.tsv`, which lists where each copy came
+from), the background logs in `Background log`.
+
+## Data
+
+Snapshots, settings, noise rules, alert rules, `error.log`, the `.reg` files of what was deleted
+(`Registry backups`), the background logs and network history (`Background log`) and the plan of
+the live monitor's registry watches (`registry-watch-plan.tsv`, and
+`registry-watch-plan-admin.tsv` as administrator: the keys it watches, made again every week) are
+kept next to the executable when that folder is writable, otherwise in `Documents\DeltaScope`.
+
+Before giving a snapshot to someone: besides the names of the files and registry keys, it holds
+the commands typed in PowerShell and the Run box, the files opened recently and the devices
+plugged in, with their serial numbers. A snapshot taken with "System" unticked holds none of
+them.
+
+Snapshots are in format 5, the layout of format 4. The development versions that came before
+1.0.0, numbered 2.0 to 2.5, wrote formats 2 to 4: their snapshots are still read and compared.
+Format 4 (2.4 and 2.5) added how far each file's creation date was set back and when each
+registry key last changed, and a snapshot also keeps the facts of the programs its system items
+start or load, the programs run and the important events. Format 3 added the NTFS file IDs and
+the dates and attributes of folders, and since 2.3 which files the NTFS change journal saw written
+and the shadow copies made with them. In format 2, renames are found by name, size and date. What
+an older snapshot lacks is left out of comparisons, which say so: snapshots taken by 2.0 lack the
+details of services and drivers, Group Policy and the security policy, and those that 2.0 and 2.1
+took without administrator rights lack the services and drivers that Windows hides from standard
+users.
+
+## Building
+
+Rust (MSVC toolchain) and the Visual Studio Build Tools:
+
+```
+cargo build --release
+```
+
+The programs are `target\release\DeltaScope.exe` and `target\release\DeltaScope-cli.exe`. The
+released ones link the C runtime statically, so that they run without the Visual C++
+redistributable: to build them the same way, set `$env:RUSTFLAGS = "-C target-feature=+crt-static"`
+in PowerShell first.
+
+On GitHub, `.github/workflows/build.yml` builds both programs and runs the tests on every push to
+the main branch, on pull requests and on demand. Each run keeps the programs and this README as
+the artifact "DeltaScope-windows-x64". Pushing a tag named after the version in `Cargo.toml`
+(`v1.0.0`) also publishes them as a release.
+
+## Credits
+
+The list of vulnerable and malicious drivers comes from the LOLDrivers project
+(https://www.loldrivers.io), under the Apache License 2.0: see `assets/loldrivers-LICENSE.txt`.
+`assets/loldrivers.txt` is the list built in; `DeltaScope-cli update-driver-list` saves the latest
+one in the same format, as `loldrivers.txt` in the data folder.

@@ -1,0 +1,28 @@
+# Build output
+/target/
+
+# What DeltaScope writes next to its executable when it runs from this folder. Snapshots hold the
+# details of a PC: never commit one. /loldrivers.txt is the downloaded driver list;
+# assets/loldrivers.txt is the built-in one and stays.
+*.dsnap
+/Snapshots/
+/Background log/
+/Kept files/
+/Registry backups/
+/settings.ini
+/custom-noise-rules.txt
+/alert-rules.txt
+/registry-watch-plan*.tsv
+/shadow-copies.txt
+/error.log
+/loldrivers.txt
+/*.exe
+
+# Editors and operating systems
+.vs/
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini

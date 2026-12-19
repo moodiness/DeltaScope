@@ -1,0 +1,113 @@
+# Builds DeltaScope.exe and DeltaScope-cli.exe on GitHub's Windows machines and runs the tests: on
+# every push to main (or master), on pull requests, and on demand (Actions > Build > Run workflow).
+# The programs and the README are kept with each run, as the artifact "DeltaScope-windows-x64".
+# Pushing a tag named after the version (v1.0.0) also publishes them as a GitHub release, once the
+# tests pass and the tag matches the version in Cargo.toml.
+name: Build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # The C runtime linked statically: the programs run on any Windows PC without the Visual C++
+  # redistributable
+  RUSTFLAGS: -C target-feature=+crt-static
+
+jobs:
+  build:
+    name: Build the programs
+    runs-on: windows-latest
+    steps:
+      # The files exactly as committed: Git on Windows would turn their line ends into CRLF
+      - name: Keep line ends as committed
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Reuse compiled dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked
+
+      # build.rs embeds the icon and the version information only when it finds the Windows SDK's
+      # rc.exe: programs without them are not kept
+      - name: Check the version information
+        shell: pwsh
+        run: |
+          foreach ($exe in 'DeltaScope.exe', 'DeltaScope-cli.exe') {
+            $v = (Get-Item "target/release/$exe").VersionInfo
+            if ($v.ProductName -ne 'DeltaScope') { throw "$exe has no version information: rc.exe was not found" }
+            "$exe $($v.FileVersion)"
+          }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$($v.FileVersion)") {
+            throw "The tag $env:GITHUB_REF_NAME does not match the version in Cargo.toml ($($v.FileVersion))"
+          }
+
+      - name: Gather the files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/DeltaScope.exe, target/release/DeltaScope-cli.exe, README.md -Destination dist
+
+      - name: Keep the programs
+        uses: actions/upload-artifact@v7
+        with:
+          name: DeltaScope-windows-x64
+          path: dist/
+          if-no-files-found: error
+
+  test:
+    name: Run the tests
+    runs-on: windows-latest
+    steps:
+      - name: Keep line ends as committed
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Reuse compiled dependencies
+        uses: Swatinem/rust-cache@v2
+
+      # GitHub's machines run as administrator, without User Account Control. The tests that need
+      # the user's own PC, or change it (a firewall rule...), are marked #[ignore] and do not run.
+      - name: Test
+        run: cargo test --release --locked --bin DeltaScope
+
+  release:
+    name: Publish the release
+    if: github.ref_type == 'tag'
+    needs: [build, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Get the programs
+        uses: actions/download-artifact@v8
+        with:
+          name: DeltaScope-windows-x64
+          path: dist
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "DeltaScope $TAG" --generate-notes

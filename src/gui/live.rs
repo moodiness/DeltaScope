@@ -1,0 +1,602 @@
+//! Live monitor: changes appear as they happen.
+
+use std::io::Write;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, RichText};
+
+use super::changes::{self, Counts, DetailAction, Filters, ProgramBox, Row, TableAction};
+use super::{open_file, App};
+use crate::model::{CompareResult, SnapshotHeader};
+use crate::monitor::{LiveEvent, LiveKind, Monitor, MonitorOptions};
+use crate::settings::{self, Settings};
+use crate::{compare, report, rules, text, win};
+
+/// Oldest events are dropped beyond this many.
+const MAX_EVENTS: usize = 2_000_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiveView {
+    Changes,
+    Network,
+    Processes,
+}
+
+pub struct LiveTab {
+    monitor: Option<Monitor>,
+    events: Vec<LiveEvent>,
+    filtered: Vec<usize>,
+    filters: Filters,
+    counts: Counts,
+    selected: Option<usize>,
+    follow: bool,
+    paused: bool,
+    dirty: bool,
+    files: bool,
+    registry: bool,
+    system: bool,
+    network: bool,
+    /// The changes, or the network activity per program
+    view: LiveView,
+    net: super::network_view::NetPane,
+    procs: super::process_view::ProcPane,
+    /// Keep copies of new files, and of these patterns.
+    vault: bool,
+    vault_patterns: Vec<String>,
+    /// The patterns being edited.
+    patterns_dialog: Option<String>,
+    /// Watching in the background: whether it runs and starts with Windows, read now and then.
+    bg_running: bool,
+    bg_with_windows: bool,
+    bg_checked: Option<Instant>,
+    started: Option<Instant>,
+    started_ft: u64,
+    ran_for: Duration,
+    noise_dialog: Option<String>,
+    status: String,
+}
+
+impl LiveTab {
+    pub fn new(s: &Settings) -> LiveTab {
+        LiveTab {
+            monitor: None,
+            events: Vec::new(),
+            filtered: Vec::new(),
+            filters: Filters::new(s.hide_noise),
+            counts: Counts::default(),
+            selected: None,
+            follow: true,
+            paused: false,
+            dirty: false,
+            files: s.live_files,
+            registry: s.live_registry,
+            system: s.live_system,
+            network: s.live_network,
+            view: LiveView::Changes,
+            net: Default::default(),
+            procs: Default::default(),
+            vault: s.vault_added,
+            vault_patterns: s.vault_patterns.clone(),
+            patterns_dialog: None,
+            bg_running: false,
+            bg_with_windows: false,
+            bg_checked: None,
+            started: None,
+            started_ft: 0,
+            ran_for: Duration::ZERO,
+            noise_dialog: None,
+            status: String::new(),
+        }
+    }
+
+    pub fn running(&self) -> bool {
+        self.monitor.is_some()
+    }
+
+    /// Starts watching (used by the self-test).
+    /// Shows the network activity, and selects the first program whose path contains `select`.
+    pub fn show_network(&mut self, select: &str) {
+        self.view = LiveView::Network;
+        self.net.select_later(select);
+    }
+
+    /// Shows a day of the network history (used by the self-test).
+    pub fn show_network_day(&mut self, day: &str) {
+        self.view = LiveView::Network;
+        self.net.show_day(day);
+    }
+
+    /// Shows the processes started, filtered with `find` (used by the self-test).
+    pub fn show_processes(&mut self, find: &str) {
+        self.view = LiveView::Processes;
+        self.procs.find_later(find);
+    }
+
+    pub fn start_now(&mut self) {
+        self.start();
+    }
+
+    /// Sets the program filter (used by the self-test).
+    pub fn set_program_filter(&mut self, text: &str) {
+        self.filters.set_program(text.to_string());
+        self.refilter();
+    }
+
+    fn start(&mut self) {
+        let o = MonitorOptions {
+            files: self.files,
+            file_roots: Vec::new(),
+            exclude: vec![settings::snapshot_dir()],
+            registry: self.registry,
+            reg_roots: Vec::new(),
+            system: self.system,
+            programs: true,
+            network: self.network,
+            vault: Some(crate::vault::VaultOptions {
+                added: self.vault,
+                patterns: self.vault_patterns.clone(),
+                ..Default::default()
+            }),
+        };
+        self.monitor = Some(Monitor::start(o));
+        self.net.set(self.monitor.as_ref().and_then(|m| m.network()));
+        self.procs.set(self.monitor.as_ref().map(|m| m.processes()), self.monitor.as_ref().is_some_and(|m| m.traces_command_lines()));
+        self.started = Some(Instant::now());
+        if self.started_ft == 0 {
+            self.started_ft = win::filetime_now();
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(mut m) = self.monitor.take() {
+            m.stop();
+        }
+        if let Some(t) = self.started.take() {
+            self.ran_for += t.elapsed();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.events.clear();
+        self.filtered.clear();
+        self.counts = Counts::default();
+        self.selected = None;
+        self.ran_for = Duration::ZERO;
+        self.started_ft = if self.running() { win::filetime_now() } else { 0 };
+        if self.started.is_some() {
+            self.started = Some(Instant::now());
+        }
+    }
+
+    /// Takes the new events from the monitor (called every frame, also when another tab is shown).
+    pub fn poll(&mut self) {
+        let Some(m) = &self.monitor else { return };
+        self.status = m.status();
+        let needle = self.filters.search.to_lowercase();
+        for ev in m.events().try_iter().take(100_000) {
+            self.counts.add(&ev.change);
+            let i = self.events.len();
+            let keep = !self.paused && !self.dirty && self.filters.matches(&ev.change, &needle);
+            self.events.push(ev);
+            if keep {
+                self.filtered.push(i);
+            }
+        }
+        if self.events.len() > MAX_EVENTS {
+            let drop = self.events.len() - MAX_EVENTS + MAX_EVENTS / 10;
+            self.events.drain(..drop);
+            self.counts = Counts::of(self.events.iter().map(|e| &e.change));
+            self.selected = None;
+            self.dirty = true;
+        }
+    }
+
+    fn refilter(&mut self) {
+        let needle = self.filters.search.to_lowercase();
+        self.filtered = self.events.iter().enumerate().filter(|(_, e)| self.filters.matches(&e.change, &needle)).map(|(i, _)| i).collect();
+        self.dirty = false;
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.ran_for + self.started.map(|t| t.elapsed()).unwrap_or_default()
+    }
+
+    fn as_result(&self, only_shown: bool) -> CompareResult {
+        let programs = self.filters.programs();
+        let pick: Vec<&LiveEvent> = if only_shown {
+            self.filtered.iter().map(|&i| &self.events[i]).collect()
+        } else {
+            // The HTML report has its own switches, but none for programs
+            self.events.iter().filter(|e| programs.matches(&e.change)).collect()
+        };
+        let mut warnings = vec![format!("Changes seen live over {}.", duration_text(self.elapsed()))];
+        if !programs.is_empty() {
+            warnings.push(programs.note());
+        }
+        let now = win::filetime_now();
+        let h = |name: &str, t: u64| SnapshotHeader {
+            name: name.into(),
+            created: t,
+            machine: win::computer_name(),
+            user: win::user_name(),
+            admin: win::is_admin(),
+            os_version: win::os_description(),
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            ..Default::default()
+        };
+        CompareResult {
+            a: h("Live monitor: start", self.started_ft),
+            b: h("Live monitor: export", now),
+            changes: pick.into_iter().filter(|e| e.kind != LiveKind::Info).map(|e| e.change.clone()).collect(),
+            warnings,
+            elapsed_ms: 0,
+            audit: false,
+        }
+    }
+
+    fn write_csv(&self, path: &str) -> std::io::Result<()> {
+        let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+        f.write_all(b"\xEF\xBB\xBF\"Time\",\"Action\",\"Category\",\"Path\",\"Details\",\"Noise\",\"Point of interest\",\"Reason\",\"Signature\",\"Count\",\"Program\"\r\n")?;
+        let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        for &i in &self.filtered {
+            let e = &self.events[i];
+            let c = &e.change;
+            writeln!(
+                f,
+                "{},{},{},{},{},{},{},{},{},{},{}\r",
+                q(&win::format_filetime(e.time)),
+                q(kind_label(e.kind)),
+                q(rules::label(&c.category)),
+                q(&c.path),
+                q(&c.summary),
+                q(if c.noise { "yes" } else { "" }),
+                q(if c.sensitive { "yes" } else { "" }),
+                q(&c.reason),
+                q(&c.signer),
+                e.count,
+                q(c.program().unwrap_or(""))
+            )?;
+        }
+        f.flush()
+    }
+}
+
+fn kind_label(k: LiveKind) -> &'static str {
+    match k {
+        LiveKind::Added => "Added",
+        LiveKind::Modified => "Modified",
+        LiveKind::Deleted => "Deleted",
+        LiveKind::Renamed => "Renamed",
+        LiveKind::Info => "Info",
+    }
+}
+
+fn duration_text(d: Duration) -> String {
+    text::duration(d)
+}
+
+pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    let mut msg: Option<Result<String, String>> = None;
+    let l = &mut app.live;
+
+    // Controls
+    ui.horizontal(|ui| {
+        if l.running() {
+            let b = egui::Button::new(RichText::new("■  Stop").size(15.0).color(Color32::WHITE)).fill(Color32::from_rgb(200, 60, 60));
+            if ui.add(b).clicked() {
+                l.stop();
+            }
+        } else {
+            let b = egui::Button::new(RichText::new("▶  Start watching").size(15.0).color(Color32::WHITE)).fill(Color32::from_rgb(40, 140, 70));
+            if ui.add_enabled(l.files || l.registry || l.system || l.network, b).clicked() {
+                l.start();
+            }
+        }
+        ui.add_enabled_ui(!l.running(), |ui| {
+            ui.checkbox(&mut l.files, "Files (all local drives)");
+            ui.checkbox(&mut l.registry, "Registry");
+            ui.checkbox(&mut l.system, "Processes, services, drivers, DLLs, ports, tasks…");
+            ui.checkbox(&mut l.network, "Network activity").on_hover_text(
+                "Which programs connect to which hosts. As administrator: every packet counted, and the names each program looks up. Otherwise: the connections, read every 2 seconds.",
+            );
+        });
+    });
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(!l.running() && l.files, |ui| {
+            ui.checkbox(&mut l.vault, "Keep copies of new files").on_hover_text(
+                "Each new file (not noise), and each new program or script anywhere, is copied as soon as nothing writes to it any more: if a program deletes it, it can be brought back. Copies are kept 7 days, 2 GB at most, files over 256 MB are skipped. They end in .kept, so they cannot run by mistake.",
+            );
+            let n = l.vault_patterns.iter().filter(|p| !p.trim().is_empty() && !p.trim().starts_with('#')).count();
+            let label = if n == 0 { "Files to always keep…".to_string() } else { format!("Files to always keep ({})…", n) };
+            if ui.button(label).on_hover_text("Patterns of files copied each time they appear or change").clicked() {
+                l.patterns_dialog = Some(l.vault_patterns.join("\r\n"));
+            }
+        });
+        if ui.button("Open the kept copies").clicked() {
+            let d = crate::vault::dir();
+            let _ = std::fs::create_dir_all(&d);
+            let _ = open_file(&d.to_string_lossy());
+        }
+    });
+    // Watching in the background
+    if l.bg_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+        l.bg_running = crate::background::is_running();
+        l.bg_with_windows = crate::background::starts_with_windows();
+        l.bg_checked = Some(Instant::now());
+    }
+    ui.horizontal(|ui| {
+        let mut on = l.bg_running;
+        if ui
+            .checkbox(&mut on, "Watch in the background")
+            .on_hover_text("Keeps watching without this window, from an icon in the notification area (next to the clock): a log of the changes per day, copies of new files, a notification for each point of interest, and a snapshot each day. Right-click the icon for its menu.")
+            .changed()
+        {
+            if on {
+                // It reads the settings when it starts
+                app.settings.vault_added = l.vault;
+                app.settings.vault_patterns = l.vault_patterns.clone();
+                app.settings.save();
+                if let Err(e) = crate::background::start() {
+                    msg = Some(Err(e));
+                }
+            } else {
+                crate::background::stop();
+            }
+            l.bg_checked = Some(Instant::now() - Duration::from_millis(1500));
+        }
+        let mut with_windows = l.bg_with_windows;
+        if ui
+            .checkbox(&mut with_windows, "Start it with Windows")
+            .on_hover_text("Adds DeltaScope to the programs that start when you sign in (for your account only, without administrator rights: the program behind each change is not named then).")
+            .changed()
+        {
+            match crate::background::set_starts_with_windows(with_windows) {
+                Ok(()) => l.bg_with_windows = with_windows,
+                Err(e) => msg = Some(Err(e)),
+            }
+        }
+        ui.checkbox(&mut app.settings.bg_notify, "Notify points of interest");
+        ui.checkbox(&mut app.settings.bg_snapshots, "A snapshot each day (the last 7 are kept)");
+        if ui.button("Logs").on_hover_text("One file per day, the last 30 days").clicked() {
+            let d = crate::background::log_dir();
+            let _ = std::fs::create_dir_all(&d);
+            let _ = open_file(&d.to_string_lossy());
+        }
+    });
+    if let Some(text) = l.patterns_dialog.as_mut() {
+        let mut close = false;
+        let mut save = false;
+        egui::Window::new("Files to always keep")
+            .collapsible(false)
+            .resizable(true)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_size([640.0, 320.0])
+            .show(ui.ctx(), |ui| {
+                ui.label("A copy is kept each time one of these files appears or changes, even in noisy places. One pattern per line:");
+                ui.label(RichText::new("*  any name on one level      **  any number of levels      ?  one character").monospace().small());
+                ui.label(RichText::new(r"e.g.  C:\Users\*\Documents\**\*.docx      C:\**\*.ps1      C:\Users\*\Desktop").monospace().small().weak());
+                ui.add(egui::TextEdit::multiline(text).desired_width(f32::INFINITY).desired_rows(10).font(egui::TextStyle::Monospace));
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        save = true;
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+                ui.label(RichText::new("Applies the next time watching starts.").small().weak());
+            });
+        if save {
+            l.vault_patterns = text.lines().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+        }
+        if close {
+            l.patterns_dialog = None;
+        }
+    }
+    if l.running() {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("●").color(Color32::from_rgb(235, 80, 80)));
+            ui.label(format!("Watching for {}", duration_text(l.elapsed())));
+            ui.label(RichText::new(&l.status).weak());
+        });
+    } else if l.events.is_empty() && !l.net.has_watch() {
+        ui.add_space(30.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("See every change the moment it happens").size(20.0).strong());
+            ui.add_space(6.0);
+            ui.label("Files created, modified, renamed or deleted on every drive, registry values, new processes,");
+            ui.label("loaded DLLs and kernel drivers, services, scheduled tasks, open ports, autostart entries…");
+            ui.label("And which programs connect to which hosts, with what they send and receive.");
+            ui.add_space(4.0);
+            ui.label(RichText::new("Install or run a program while watching to see exactly what it does.").weak());
+        });
+        return;
+    } else {
+        ui.label(RichText::new(format!("Stopped. Watched for {}.", duration_text(l.elapsed()))).weak());
+    }
+
+    // The changes, or the network activity
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut l.view, LiveView::Changes, RichText::new(format!("Changes ({})", text::num(l.events.len() as u64))).strong());
+        let n = l.net.programs();
+        let label = if n == 0 { "Network activity".to_string() } else { format!("Network activity ({})", text::plural(n as u64, "program")) };
+        ui.selectable_value(&mut l.view, LiveView::Network, RichText::new(label).strong());
+        let n = l.procs.count();
+        let label = if n == 0 { "Processes started".to_string() } else { format!("Processes started ({})", text::num(n as u64)) };
+        ui.selectable_value(&mut l.view, LiveView::Processes, RichText::new(label).strong())
+            .on_hover_text("Every program started while watching, with its command line and the program that started it");
+    });
+    if l.view == LiveView::Network {
+        let running = l.running();
+        super::network_view::show(ui, &mut l.net, running);
+        finish(app, msg);
+        return;
+    }
+    if l.view == LiveView::Processes {
+        let running = l.running();
+        super::process_view::show(ui, &mut l.procs, running);
+        finish(app, msg);
+        return;
+    }
+
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut l.follow, "Follow the newest").on_hover_text("Keep the newest change in view");
+        if ui.checkbox(&mut l.paused, "Freeze the list").on_hover_text("Changes are still recorded, the list stops moving").changed() && !l.paused {
+            l.dirty = true;
+        }
+        if ui.button("Clear").clicked() {
+            l.clear();
+        }
+        ui.menu_button("Export ⏷", |ui| {
+            if ui.button("HTML report (interactive)…").clicked() {
+                ui.close_menu();
+                let name = format!("DeltaScope live {}.html", win::format_filetime_compact(win::filetime_now()));
+                if let Some(f) = rfd::FileDialog::new().set_file_name(name).add_filter("HTML report", &["html"]).save_file() {
+                    let f = f.to_string_lossy().to_string();
+                    msg = Some(report::write_html(&l.as_result(false), &f).map(|_| f.clone()).map_err(|e| e.to_string()));
+                    if msg.as_ref().is_some_and(|m| m.is_ok()) {
+                        let _ = open_file(&f);
+                    }
+                }
+            }
+            if ui.button("CSV (the changes shown, with times)…").clicked() {
+                ui.close_menu();
+                let name = format!("DeltaScope live {}.csv", win::format_filetime_compact(win::filetime_now()));
+                if let Some(f) = rfd::FileDialog::new().set_file_name(name).add_filter("CSV", &["csv"]).save_file() {
+                    let f = f.to_string_lossy().to_string();
+                    msg = Some(l.write_csv(&f).map(|_| f).map_err(|e| e.to_string()));
+                }
+            }
+            if ui.button("JSON (the changes shown)…").clicked() {
+                ui.close_menu();
+                let name = format!("DeltaScope live {}.json", win::format_filetime_compact(win::filetime_now()));
+                if let Some(f) = rfd::FileDialog::new().set_file_name(name).add_filter("JSON", &["json"]).save_file() {
+                    let f = f.to_string_lossy().to_string();
+                    msg = Some(report::write_json(&l.as_result(true), &f).map(|_| f).map_err(|e| e.to_string()));
+                }
+            }
+        });
+    });
+
+    // Which program made each change: traced as administrator
+    let programs = l.monitor.as_ref().is_some_and(|m| m.programs_traced()) || l.events.iter().rev().take(200).any(|e| e.change.program().is_some());
+    let program_box = if programs || win::is_admin() { ProgramBox::Yes } else { ProgramBox::NotTraced };
+    let mut changed = changes::category_chips(ui, &mut l.filters, &l.counts);
+    changed |= changes::filter_bar(ui, &mut l.filters, &l.counts, l.filtered.len(), program_box);
+    if changed || (l.dirty && !l.paused) {
+        l.refilter();
+    }
+    ui.separator();
+
+    let mut action = TableAction::None;
+    let mut detail = DetailAction::None;
+    egui::TopBottomPanel::bottom("live-details").resizable(true).default_height(230.0).min_height(110.0).show_inside(ui, |ui| {
+        match l.selected.and_then(|i| l.events.get(i)) {
+            Some(e) => {
+                let extra = format!(
+                    "· {}{}",
+                    win::format_filetime(e.time),
+                    if e.count > 1 { format!(" · changed {} times", e.count) } else { String::new() }
+                );
+                detail = changes::details(ui, &e.change, Some(extra), None, true);
+            }
+            None => {
+                ui.add_space(20.0);
+                ui.label(RichText::new("Select a change to see its details.").weak());
+            }
+        }
+    });
+    egui::CentralPanel::default().show_inside(ui, |ui| {
+        let events = &l.events;
+        let get = |i: usize| {
+            let e = &events[i];
+            Row {
+                change: &e.change,
+                time: Some(e.time),
+                action: Some(kind_label(e.kind)),
+                count: e.count,
+            }
+        };
+        let follow = l.follow && !l.paused;
+        action = changes::table(ui, "live-table", &l.filtered, &get, &mut l.selected, follow, true, programs);
+    });
+
+    let open = match (&action, &detail) {
+        (TableAction::Open(i), _) => Some(*i),
+        (_, DetailAction::Open) => l.selected,
+        _ => None,
+    };
+    if let DetailAction::MarkNoise(p) = &detail {
+        l.noise_dialog = Some(p.clone());
+    }
+    let history = match (&detail, l.selected.and_then(|i| l.events.get(i))) {
+        (DetailAction::History, Some(e)) => Some(crate::history::Target::of_change(&e.change)),
+        _ => None,
+    };
+    let text_diff = match (&detail, l.selected.and_then(|i| l.events.get(i))) {
+        (DetailAction::TextDiff, Some(e)) => Some(e.change.clone()),
+        _ => None,
+    };
+    if let (DetailAction::BringBack, Some(e)) = (&detail, l.selected.and_then(|i| l.events.get(i))) {
+        msg = Some(crate::recover::bring_back(&e.change).map(|p| format!("Brought back: {}", p)));
+    }
+    if let Some(i) = open {
+        if let Some(e) = l.events.get(i) {
+            if let Err(e) = changes::open_location(&e.change) {
+                msg = Some(Err(e));
+            }
+        }
+    }
+    if let Some(p) = changes::picked_program(&action, &detail) {
+        l.filters.pick_program(p);
+        l.refilter();
+    }
+    if let Some(pattern) = changes::noise_dialog(ui.ctx(), &mut l.noise_dialog) {
+        match settings::add_noise_pattern(&pattern) {
+            Ok(()) => {
+                let mut list: Vec<_> = l.events.iter().map(|e| e.change.clone()).collect();
+                compare::classify(&mut list);
+                for (e, c) in l.events.iter_mut().zip(list) {
+                    // A new rule can only add noise.
+                    if c.noise {
+                        e.change.noise = true;
+                    }
+                }
+                l.counts = Counts::of(l.events.iter().map(|e| &e.change));
+                l.dirty = true;
+                msg = Some(Ok(format!("Rule added: {}", pattern)));
+            }
+            Err(e) => msg = Some(Err(e.to_string())),
+        }
+    }
+    finish(app, msg);
+    if let Some(t) = history {
+        app.show_history(t, vec![settings::snapshot_dir()], win::computer_name());
+    }
+    if let Some(c) = text_diff {
+        app.show_text_diff(&c);
+    }
+}
+
+/// Keeps the settings in step with the options, and reports `msg`.
+fn finish(app: &mut App, msg: Option<Result<String, String>>) {
+    let l = &app.live;
+    let s = &mut app.settings;
+    s.live_files = l.files;
+    s.live_registry = l.registry;
+    s.live_system = l.system;
+    s.live_network = l.network;
+    s.vault_added = l.vault;
+    if s.vault_patterns != l.vault_patterns {
+        s.vault_patterns = l.vault_patterns.clone();
+        s.save();
+    }
+    if let Some(m) = msg {
+        match m {
+            Ok(t) if t.starts_with("Rule added") || t.starts_with("Brought back") => app.info(t),
+            Ok(t) => app.info(format!("Saved: {}", t)),
+            Err(e) => app.error(e),
+        }
+    }
+}

@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DeltaScope report</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1f2328; --muted: #5f6b7a; --line: #e1e4e8; --hover: #f0f3f6;
+    --add: #1a7f37; --mod: #0b62c4; --del: #c4251c; --warn: #8a5a00; --warnbg: #fff6d6; --accent: #0b62c4;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1216; --panel: #171b21; --text: #e6e9ee; --muted: #98a2ae; --line: #2a3038; --hover: #1e242c;
+      --add: #4cc469; --mod: #6cb2ff; --del: #ff6b61; --warn: #e3b341; --warnbg: #33290c; --accent: #6cb2ff;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+  header { padding: 22px 28px 8px; }
+  h1 { font-size: 20px; margin: 0 0 2px; font-weight: 600; }
+  .muted { color: var(--muted); }
+  .snaps { display: flex; gap: 12px; align-items: stretch; flex-wrap: wrap; margin-top: 14px; }
+  .snap { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; min-width: 260px; }
+  .snap .lbl { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .snap .name { font-weight: 600; font-size: 15px; }
+  .arrow { align-self: center; color: var(--muted); font-size: 22px; }
+  .warnings { margin-top: 12px; padding: 9px 13px; background: var(--warnbg); border-radius: 6px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px; padding: 12px 28px 6px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; cursor: pointer; text-align: left; font: inherit; color: inherit; }
+  .card:hover { background: var(--hover); }
+  .card.active { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  .card .t { font-weight: 600; font-size: 13px; }
+  .card .n { font-size: 12px; margin-top: 2px; }
+  .a { color: var(--add); } .m { color: var(--mod); } .d { color: var(--del); } .w { color: var(--warn); }
+  .toolbar { position: sticky; top: 0; z-index: 2; background: var(--bg); padding: 10px 28px; display: flex; gap: 16px;
+             align-items: center; flex-wrap: wrap; border-bottom: 1px solid var(--line); }
+  .toolbar input[type=search] { flex: 1; min-width: 240px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px;
+             background: var(--panel); color: var(--text); font: inherit; }
+  .toolbar label { white-space: nowrap; color: var(--muted); user-select: none; }
+  main { padding: 4px 28px 48px; }
+  .count { color: var(--muted); padding: 10px 0 6px; }
+  table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+  col.k { width: 92px; } col.c { width: 170px; }
+  td { padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  tr.row { cursor: pointer; }
+  tr.row:hover td { background: var(--hover); }
+  tr.noise td { opacity: .55; }
+  .kind { font-size: 12px; font-weight: 600; white-space: nowrap; }
+  .path { font-family: "Cascadia Mono", Consolas, monospace; font-size: 12.5px; word-break: break-all; }
+  .sum { color: var(--muted); font-size: 12.5px; margin-top: 2px; word-break: break-word; }
+  .reason { color: var(--warn); font-size: 12.5px; margin-top: 2px; }
+  .cat { color: var(--muted); font-size: 12px; }
+  tr.det td { background: var(--panel); }
+  pre { margin: 0; white-space: pre-wrap; word-break: break-all; font: 12px/1.5 "Cascadia Mono", Consolas, monospace; }
+  button.more { margin: 16px 0; padding: 7px 16px; border: 1px solid var(--line); background: var(--panel); color: var(--text);
+                border-radius: 6px; cursor: pointer; font: inherit; }
+  .empty { padding: 30px 0; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>DeltaScope · change report</h1>
+  <div class="muted" id="gen"></div>
+  <div class="snaps" id="snaps"></div>
+  <div id="warn"></div>
+</header>
+<div class="cards" id="cards"></div>
+<div class="toolbar">
+  <input type="search" id="q" placeholder="Filter by path or text…" autocomplete="off">
+  <label><input type="checkbox" id="fA" checked> Added</label>
+  <label><input type="checkbox" id="fM" checked> Modified</label>
+  <label><input type="checkbox" id="fD" checked> Deleted</label>
+  <label><input type="checkbox" id="fN" checked> Hide noise</label>
+  <label><input type="checkbox" id="fS"> Points of interest only</label>
+</div>
+<main>
+  <div class="count" id="count"></div>
+  <table><colgroup><col class="k"><col><col class="c"></colgroup><tbody id="rows"></tbody></table>
+  <button class="more" id="more" hidden>Show more</button>
+</main>
+<script>
+// Item layout: [category index, kind (0 added, 1 modified, 2 deleted), path, summary, noise, point of interest, reason, signature, details]
+const D = /*DATA*/null;
+const KINDS = D.audit ? ['Present', 'Modified', 'Deleted'] : ['Added', 'Modified', 'Deleted'], KC = D.audit ? ['p', 'm', 'd'] : ['a', 'm', 'd'];
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const fmt = n => n.toLocaleString('en-US');
+let cat = -1, list = [], shown = 0;
+
+function snapCard(s, label) {
+  return '<div class="snap"><div class="lbl">' + label + '</div><div class="name">' + esc(s.name) + '</div><div class="muted">'
+    + esc(s.date) + ' · ' + esc(s.machine) + (s.admin ? '' : ' · not run as administrator') + '</div></div>';
+}
+
+function passes(it, ignoreCat) {
+  if (!ignoreCat && cat >= 0 && it[0] !== cat) return false;
+  if (!$(['fA', 'fM', 'fD'][it[1]]).checked) return false;
+  if ($('fN').checked && it[4]) return false;
+  if ($('fS').checked && !it[5]) return false;
+  return true;
+}
+
+function renderCards() {
+  const c = D.cats.map(() => [0, 0, 0, 0]);
+  const total = [0, 0, 0, 0];
+  for (const it of D.items) {
+    if (!passes(it, true)) continue;
+    c[it[0]][it[1]]++; total[it[1]]++;
+    if (it[5]) { c[it[0]][3]++; total[3]++; }
+  }
+  const counts = n => D.audit ? fmt(n[0]) : '<span class="a">+' + fmt(n[0]) + '</span> · <span class="m">~' + fmt(n[1]) + '</span> · <span class="d">−' + fmt(n[2]) + '</span>';
+  const card = (i, title, n) => '<button class="card' + (cat === i ? ' active' : '') + '" data-c="' + i + '"><div class="t">' + esc(title)
+    + '</div><div class="n">' + counts(n)
+    + (n[3] ? ' · <span class="w">⚠ ' + fmt(n[3]) + '</span>' : '') + '</div></button>';
+  let h = card(-1, D.audit ? 'Everything' : 'All changes', total);
+  D.cats.forEach((name, i) => { if (c[i][0] + c[i][1] + c[i][2]) h += card(i, name, c[i]); });
+  $('cards').innerHTML = h;
+}
+
+function apply() {
+  const q = $('q').value.trim().toLowerCase();
+  list = D.items.filter(it => passes(it, false) && (!q || (it[2] + ' ' + it[3] + ' ' + it[6] + ' ' + it[7]).toLowerCase().includes(q)));
+  list.sort((x, y) => (y[5] - x[5]) || 0); // points of interest first, original order otherwise
+  $('rows').innerHTML = '';
+  shown = 0;
+  more();
+  const noun = D.audit ? ['item', 'items'] : ['change', 'changes'];
+  $('count').textContent = fmt(list.length) + ' ' + noun[list.length === 1 ? 0 : 1] + ' shown';
+  renderCards();
+}
+
+function more() {
+  const end = Math.min(list.length, shown + 400);
+  let h = '';
+  for (let i = shown; i < end; i++) {
+    const it = list[i];
+    h += '<tr class="row' + (it[4] ? ' noise' : '') + '" data-i="' + i + '"><td class="kind ' + KC[it[1]] + '">' + (it[5] ? '⚠ ' : '') + KINDS[it[1]]
+      + '</td><td><div class="path">' + esc(it[2]) + '</div>' + (it[3] ? '<div class="sum">' + esc(it[3]) + '</div>' : '')
+      + (it[6] ? '<div class="reason">' + esc(it[6]) + '</div>' : '') + '</td><td class="cat">' + esc(D.cats[it[0]]) + '</td></tr>';
+  }
+  $('rows').insertAdjacentHTML('beforeend', h);
+  shown = end;
+  $('more').hidden = shown >= list.length;
+  if (!list.length) $('rows').innerHTML = '<tr><td colspan="3" class="empty">No change matches these filters.</td></tr>';
+}
+
+$('rows').addEventListener('click', e => {
+  const tr = e.target.closest('tr.row');
+  if (!tr) return;
+  const next = tr.nextElementSibling;
+  if (next && next.classList.contains('det')) { next.remove(); return; }
+  const it = list[+tr.dataset.i];
+  const text = it[8] || [KINDS[it[1]] + ' · ' + D.cats[it[0]], it[2], '', it[3], it[7] ? 'Signature: ' + it[7] : ''].join('\n');
+  tr.insertAdjacentHTML('afterend', '<tr class="det"><td></td><td colspan="2"><pre>' + esc(text) + '</pre></td></tr>');
+});
+$('cards').addEventListener('click', e => {
+  const b = e.target.closest('.card');
+  if (!b) return;
+  cat = +b.dataset.c;
+  apply();
+});
+$('more').addEventListener('click', more);
+let timer;
+$('q').addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(apply, 150); });
+['fA', 'fM', 'fD', 'fN', 'fS'].forEach(id => $(id).addEventListener('change', apply));
+
+if (D.audit) {
+  const flagged = D.items.filter(it => it[5] && !it[4]).length;
+  document.querySelector('h1').textContent = 'DeltaScope · security check';
+  document.title = 'DeltaScope security check';
+  $('gen').textContent = 'Generated ' + D.generated + ' · ' + fmt(D.items.length) + ' items checked, '
+    + fmt(flagged) + (flagged === 1 ? ' point' : ' points') + ' of interest' + (D.truncated ? ' · list truncated' : '');
+  $('snaps').innerHTML = snapCard(D.b, 'Checked');
+  ['fA', 'fM', 'fD'].forEach(id => { $(id).parentElement.hidden = true; });
+  $('fS').checked = flagged > 0;
+} else {
+  $('gen').textContent = 'Generated ' + D.generated + ' · ' + fmt(D.items.length) + ' changes in total, '
+    + fmt(D.items.filter(it => it[4]).length) + ' of them classified as noise' + (D.truncated ? ' · list truncated' : '');
+  $('snaps').innerHTML = snapCard(D.a, 'Before') + '<div class="arrow">→</div>' + snapCard(D.b, 'After');
+}
+if (D.warnings.length) $('warn').innerHTML = '<div class="warnings">' + D.warnings.map(esc).join('<br>') + '</div>';
+apply();
+</script>
+</body>
+</html>
