@@ -50,7 +50,11 @@ Usage:
       Compares two folders or backups.
       --content             Also compares the bytes of same-size files (finds damaged copies)
       --html, --csv, --json, --verbose, --filter    As above
-  DeltaScope-cli monitor [options]                  Shows changes as they happen, until Ctrl+C.
+  DeltaScope-cli monitor [options]                  Shows changes as they happen, until Ctrl+C. As
+                                                    administrator also DLLs loaded from writable
+                                                    folders or side-loaded, drivers loaded, threads
+                                                    started in another program, and scripts that
+                                                    deserve a look (PowerShell, antimalware scans).
       --root <folder>       Folder or drive to watch (repeatable, default: every local drive)
       --no-files, --no-registry, --no-system
       --no-copies           Keeps no copies of new files (see "Keep copies of new files" in the window)
@@ -59,6 +63,10 @@ Usage:
                             a name (setup or setup.exe), * and ? as wildcards (*setup*), a folder
                             (C:\Program Files\App) or a process number
       --hide-program <name> Hides the changes made by this program (repeatable; administrators)
+      --reads               Also follows the files read (administrators): every file the --program
+                            programs read, and the sensitive files (saved passwords and cookies,
+                            password vaults, registry hives, SSH and private keys, mailboxes) any
+                            program reads; a summary per program and file is printed at the end
       --include-noise       Also shows noise
       --log <file.csv>      Also writes the events to a CSV file (those the program filters keep)
       --duration <seconds>  Stops after this time
@@ -759,7 +767,7 @@ fn network_cmd(a: &mut Args) -> Result<(), Fail> {
     // The event trace as administrator, else the connection table
     let mut tracer = None;
     if win::is_admin() {
-        match crate::etw::Tracer::start(false, false, true, None) {
+        match crate::etw::Tracer::start(crate::etw::TraceOptions { network: true, ..Default::default() }) {
             Ok(t) => tracer = Some(t),
             Err(e) => say(&format!("The event trace could not start ({}): the connections are read every 2 seconds instead.", e)),
         }
@@ -1604,11 +1612,15 @@ fn monitor(a: &mut Args) -> Result<(), Fail> {
     o.registry = !a.flag("--no-registry");
     o.system = !a.flag("--no-system");
     o.programs = !a.flag("--no-programs");
+    o.reads = a.flag("--reads");
     // Shown by the "network" command
     o.network = false;
     let programs = ProgramFilter::from_lists(&a.values("--program")?, &a.values("--hide-program")?);
     if !o.programs && !programs.is_empty() {
         return Err(Fail::Usage("--program and --hide-program need the program of each change: leave out --no-programs.".into()));
+    }
+    if !o.programs && o.reads {
+        return Err(Fail::Usage("--reads needs the event trace: leave out --no-programs.".into()));
     }
     if !a.flag("--no-copies") {
         o.vault = Some(Settings::load().vault());
@@ -1642,10 +1654,15 @@ fn monitor(a: &mut Args) -> Result<(), Fail> {
     if !o.files && !o.registry && !o.system {
         return Err(Fail::Usage("Nothing to watch.".into()));
     }
+    let reads = o.reads;
     let mut m = Monitor::start(o);
+    m.set_read_programs(&programs);
     say("Watching for changes (Ctrl+C to stop)…");
     let first_status = m.status();
     say(&first_status);
+    if reads && m.reads().is_none() {
+        say("Files read: not followed (only administrators can see them).");
+    }
     if !programs.is_empty() {
         say(&format!("Program filter: {}", programs.text()));
         if !m.programs_traced() {
@@ -1696,6 +1713,9 @@ fn monitor(a: &mut Args) -> Result<(), Fail> {
         }
     }
     m.stop();
+    if let Some(r) = m.reads() {
+        print_reads(&r.list(), &programs);
+    }
     say(&format!(
         "Stopped after {:.0} s: {} shown{}{}.",
         t.elapsed().as_secs_f64(),
@@ -1704,6 +1724,48 @@ fn monitor(a: &mut Args) -> Result<(), Fail> {
         if left_out > 0 { format!(", {} left out by the program filter", text::num(left_out)) } else { String::new() }
     ));
     Ok(())
+}
+
+/// Files read shown per program at the end of a watch, at most.
+const READS_SHOWN: usize = 30;
+
+/// The files read, per program (the programs the filter keeps), the most read first.
+fn print_reads(list: &[crate::reads::Read], programs: &ProgramFilter) {
+    let mut by_program: Vec<(&str, Vec<&crate::reads::Read>)> = Vec::new();
+    for r in list.iter().filter(|r| programs.keeps_program(&r.program, Some(r.pid))) {
+        match by_program.iter_mut().find(|(p, _)| *p == &*r.program) {
+            Some((_, v)) => v.push(r),
+            None => by_program.push((&r.program, vec![r])),
+        }
+    }
+    say("");
+    if by_program.is_empty() {
+        say("Files read: none seen.");
+        return;
+    }
+    say("Files read:");
+    for (program, mut files) in by_program {
+        files.sort_by_key(|r| std::cmp::Reverse(r.bytes));
+        let total: u64 = files.iter().map(|r| r.bytes).sum();
+        say(&format!("  {} ({} in {})", program, text::size(total), text::plural(files.len() as u64, "file")));
+        for r in files.iter().take(READS_SHOWN) {
+            let mark = if r.flagged { "! " } else { "  " };
+            let what = r.kind.map(|k| format!("  · {}", k.what())).unwrap_or_default();
+            say(&format!(
+                "    {}{:>10} {:>7}  {} → {}  {}{}",
+                mark,
+                text::size(r.bytes),
+                text::plural(r.count, "read"),
+                win::format_time(r.first),
+                win::format_time(r.last),
+                r.path,
+                what
+            ));
+        }
+        if files.len() > READS_SHOWN {
+            say(&format!("    … and {} more", text::plural((files.len() - READS_SHOWN) as u64, "file")));
+        }
+    }
 }
 
 fn print_event(ev: &LiveEvent, include_noise: bool, shown: &mut u64, hidden: &mut u64) {

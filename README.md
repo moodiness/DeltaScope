@@ -197,6 +197,40 @@ from a terminal.
   signature. As administrator the kernel's event trace tells of each process as it starts, with its
   command line, even of one that ends at once; otherwise the list of processes is read twice a
   second.
+- **DLLs and drivers loaded** ("DLLs and drivers" in the live monitor, as administrator): every DLL
+  each process loads while watching, once per process, with where it is in memory and its
+  signature, and every driver loaded into the kernel. Points of interest, each path once: a driver
+  loaded (its signature checked and compared with the LOLDrivers list), a DLL loaded from a folder
+  writable without administrator rights, and a DLL that has the name of a Windows DLL (one in
+  System32) loaded from another folder, a way to make a signed program run planted code (DLL
+  side-loading; the C and C++ runtimes and other DLLs programs commonly bring along are left out).
+- **Threads started in another program** (as administrator): a program that starts a thread in
+  another one runs its code inside it (code injection). Each one is a point of interest, with both
+  programs, the address the thread starts at and the DLL it falls in (or none: code the program
+  wrote into memory). Left out: the first thread of a new process, the threads Windows starts that
+  way on its own (System, the console's Ctrl+C handlers from csrss.exe), DeltaScope's own, and the
+  same two processes again.
+- **Files read** ("Files read" in the live monitor, an option off by default, `DeltaScope-cli monitor
+  --reads`; as administrator): every file the programs named in the program filter read, and the
+  sensitive files any program reads: the passwords, cookies and keys saved by Chrome, Edge, Brave,
+  Opera and Firefox, password vaults (`*.kdbx`), the registry hives SAM, SECURITY and SYSTEM and
+  their backups, the Active Directory database (`NTDS.dit`), Windows' protected secrets (DPAPI keys,
+  saved credentials, the credential vault), SSH keys, certificates and keys (`*.pfx`, `*.p12`,
+  `*.pem`, `*.key`) and Outlook mailboxes. Reads are added up per program and file (bytes, number of
+  reads, first and last time). A sensitive file read by a program it does not belong to (the
+  browser for its own files, Windows for its hives, Microsoft Defender and Windows Search for
+  everything...) is a point of interest: "Read the passwords saved by the browser". With the option
+  on, the background watch (run as administrator) follows the sensitive files too. DeltaScope never
+  reads these files itself. A file already open when watching started is not named, so its reads
+  are not seen.
+- **Scripts run** ("Scripts" in the live monitor, as administrator): what the antimalware scans
+  (AMSI) saw, PowerShell, VBScript and JScript, Office macros and .NET assemblies loaded from
+  memory, and the script blocks PowerShell writes (all of them when its "script block logging"
+  policy is on, otherwise the ones it finds suspicious itself). Text is kept up to 64 KB per
+  script (AMSI gives at most 32 KB), binary content by its size and SHA-256; the same text run
+  again by the same program is one line. A script that starts a script host the way malware does,
+  runs code it downloads or decodes, or tries to turn off the antimalware scan, or that the
+  antimalware program finds malicious, is a point of interest.
 - **Acting on a program**, from "Processes started" and "Network activity", always after a
   question: end one of its processes, or block it in Windows Firewall (as administrator: two rules,
   in and out, named "DeltaScope: block ..." in the group "DeltaScope"; "Remove the firewall block"
@@ -294,7 +328,12 @@ from a terminal.
   With nothing changing it uses no CPU. A hive that Windows unloads and loads again (a user signing
   out and in) is not reported as deleted and added: only what really changed in it is. A hive that
   Windows loads after the start (HKLM\DRIVERS when it needs it, the profile of a user who signs in)
-  is watched from then on.
+  is watched from then on. As administrator, the event trace that names the programs also shows
+  the DLLs and drivers loaded, the threads started in another program, the scripts run and, as an
+  option, the files read (see above); their points of interest are changes like the others, in the
+  list, the exports, the command line and the background watch's log and notifications. The status
+  line says how many events the trace read, and how many Windows could not deliver when the PC is
+  very busy.
 - **Speed on recent processors**: on processors with performance and efficient cores (Intel since
   the 12th generation), the window and the command line ask Windows not to slow them down: on the
   efficient cores, reading the registry takes twice as long. The background watch leaves that to
@@ -362,6 +401,7 @@ DeltaScope-cli network-log --days
 DeltaScope-cli network-log 2026-12-18 --find chrome
 DeltaScope-cli monitor --log changes.csv
 DeltaScope-cli monitor --program setup.exe --program msiexec.exe
+DeltaScope-cli monitor --reads --program setup.exe
 DeltaScope-cli record "C:\Downloads\setup.exe"
 DeltaScope-cli snap "Before cleanup" --shadow-copy
 DeltaScope-cli snap "With WSL" --wsl-files
@@ -383,6 +423,10 @@ file, a folder or a registry key (`--value` for one of its values, `--category s
 like for a system item) and reads every saved snapshot of this PC. `network` prints each new host
 a program talks to, then, at Ctrl+C or after `--duration`, what each program sent and received
 (`--program` and `--hide-program` as for `monitor`, `--local` for the connections within the PC).
+`monitor --reads` also follows the files read (as administrator): the files the `--program`
+programs read and the sensitive files any program reads; a sensitive file read by a program it
+does not belong to is printed as it happens, and at Ctrl+C or after `--duration` each program's
+files are listed, the most read first, with bytes, reads, first and last time.
 `network-log` prints a day of the network history the background watch wrote (today by default):
 each program, busiest first, with its hosts, and the programs seen on the network for the first
 time that day. `--days` lists the days kept, `--find` keeps the programs and hosts that contain a
@@ -435,6 +479,11 @@ when "Let Windows track app launches" is off: the snapshot says so.
 Network activity: as administrator every packet is counted and the names looked up are seen;
 otherwise the connections are read every 2 seconds (Windows lets only administrators read the DNS
 cache, so hosts are then shown by their address).
+The DLLs and drivers loaded, the threads started in another program, the files read and the
+scripts run come from the event trace: administrators only. PowerShell writes every script block
+only when its "script block logging" policy is on (Group Policy: Administrative Templates >
+Windows Components > Windows PowerShell); otherwise its scripts are seen through the antimalware
+scans, which need an antimalware program that uses AMSI, such as Microsoft Defender.
 Files hidden from Windows can only be looked for as administrator, since the disk is read
 directly, and only administrators can block a program in the firewall. Processes started: without
 administrator rights, a process that lives less than half a second can be missed, and the command

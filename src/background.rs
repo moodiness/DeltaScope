@@ -562,6 +562,8 @@ pub fn run() -> i32 {
         programs: true,
         // For the network history of each day, and the programs that use it for the first time
         network: true,
+        // Without a program filter: the sensitive files read by programs they do not belong to
+        reads: s.live_reads,
         vault: Some(s.vault()),
     };
 

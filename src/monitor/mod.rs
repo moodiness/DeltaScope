@@ -13,7 +13,9 @@
 //!   once or, for new executables and programs, after a digital signature check made by a helper
 //!   thread, so that a slow check never delays the other events;
 //! - programs (etw.rs): run as administrator, an event trace names the program behind each change.
-//!   Events then wait until the trace has caught up with them (about a second).
+//!   Events then wait until the trace has caught up with them (about a second). The same trace
+//!   follows the DLLs and drivers loaded, the threads started in another program, the files read
+//!   (an option) and the scripts run; what deserves a look there becomes an event (trace.rs).
 //!
 //! Producers never wait: a channel holds at most CHANNEL_CAP events, and the events that do not
 //! fit are counted and reported later by one Info event.
@@ -36,6 +38,7 @@ use crate::win;
 pub(crate) mod files;
 mod registry;
 mod system;
+pub(crate) mod trace;
 
 /// Events a channel holds at most; more are counted as lost. The channels grow as needed: a
 /// bounded channel would reserve all its slots up front (a LiveEvent takes several hundred bytes).
@@ -81,6 +84,9 @@ pub struct MonitorOptions {
     /// Follow the network activity of each program (every packet as administrator, else the
     /// connections read every 2 seconds).
     pub network: bool,
+    /// Follow the files read: those of the programs chosen with `set_read_programs`, and the
+    /// sensitive files read by any program (administrators; see reads.rs).
+    pub reads: bool,
     /// Keep copies of new files (see vault.rs).
     pub vault: Option<crate::vault::VaultOptions>,
 }
@@ -96,6 +102,7 @@ impl Default for MonitorOptions {
             system: true,
             programs: true,
             network: true,
+            reads: false,
             vault: None,
         }
     }
@@ -166,6 +173,8 @@ pub(crate) struct Shared {
     pub(crate) programs: Mutex<String>,
     /// Keeps copies of new files.
     pub(crate) vault: std::sync::OnceLock<Arc<crate::vault::Vault>>,
+    /// The DLLs and drivers the trace reported.
+    pub(crate) traced: trace::Traced,
 }
 
 impl Shared {
@@ -314,6 +323,10 @@ pub struct Monitor {
     network: Option<Arc<crate::netwatch::NetWatch>>,
     /// The processes started while watching
     procs: Arc<crate::proclog::ProcLog>,
+    /// The DLLs and drivers loaded, the files read and the scripts run (traced only)
+    loads: Option<Arc<crate::loads::LoadLog>>,
+    reads: Option<Arc<crate::reads::ReadLog>>,
+    scripts: Option<Arc<crate::scripts::ScriptLog>>,
 }
 
 impl Monitor {
@@ -338,8 +351,21 @@ impl Monitor {
         spawn(&mut threads, "signatures", move || checker(check_rx, done_tx, check_pool, check_progress));
         // Started first, so that the programs behind the first changes are known
         let traced_procs = crate::proclog::ProcLog::new(crate::proclog::Source::Trace);
+        let (loads, reads, scripts) = (crate::loads::LoadLog::new(), o.reads.then(crate::reads::ReadLog::new), crate::scripts::ScriptLog::new());
+        let (notice_tx, notice_rx) = unbounded();
         let tracer = if o.programs {
-            match etw::Tracer::start(false, true, o.network, Some(traced_procs.clone())) {
+            let to = etw::TraceOptions {
+                changes: true,
+                network: o.network,
+                procs: Some(traced_procs.clone()),
+                loads: Some(loads.clone()),
+                threads: true,
+                reads: reads.clone(),
+                scripts: Some(scripts.clone()),
+                notices: Some(notice_tx),
+                ..Default::default()
+            };
+            match etw::Tracer::start(to) {
                 Ok(t) => Some(Arc::new(t)),
                 Err(e) => {
                     if let Ok(mut s) = shared.programs.lock() {
@@ -357,6 +383,15 @@ impl Monitor {
         let router = Router::new(out_tx, shared.clone(), tracer.clone());
         let router_stop = stop_rx.clone();
         spawn(&mut threads, "events", move || router.run(in_rx, router_stop, check_tx, done_rx));
+        // What the trace saw that deserves a look
+        let (loads, reads, scripts) = match &tracer {
+            Some(_) => {
+                let (s, st, l) = (sink.clone(), stop_rx.clone(), loads.clone());
+                spawn(&mut threads, "trace notices", move || trace::run(notice_rx, st, s, Some(l)));
+                (Some(loads), reads, Some(scripts))
+            }
+            None => (None, None, None),
+        };
 
         let files = if o.files {
             let roots = if o.file_roots.is_empty() { files::fixed_drives() } else { files::normalize_roots(&o.file_roots) };
@@ -431,12 +466,55 @@ impl Monitor {
             p
         };
 
-        Monitor { events: out_rx, shared, options: o, progress, files, registry, stop_tx: Some(stop_tx), threads, tracer, network, procs }
+        Monitor {
+            events: out_rx,
+            shared,
+            options: o,
+            progress,
+            files,
+            registry,
+            stop_tx: Some(stop_tx),
+            threads,
+            tracer,
+            network,
+            procs,
+            loads,
+            reads,
+            scripts,
+        }
     }
 
     /// The processes started while watching.
     pub fn processes(&self) -> Arc<crate::proclog::ProcLog> {
         self.procs.clone()
+    }
+
+    /// The DLLs and drivers loaded while watching (administrators only).
+    pub fn loads(&self) -> Option<Arc<crate::loads::LoadLog>> {
+        self.loads.clone()
+    }
+
+    /// The files read while watching, when followed (administrators only).
+    pub fn reads(&self) -> Option<Arc<crate::reads::ReadLog>> {
+        self.reads.clone()
+    }
+
+    /// The scripts run while watching (administrators only).
+    pub fn scripts(&self) -> Option<Arc<crate::scripts::ScriptLog>> {
+        self.scripts.clone()
+    }
+
+    /// Whether PowerShell's script block events, and the antimalware scans, are followed.
+    pub fn script_sources(&self) -> (bool, bool) {
+        self.tracer.as_ref().map_or((false, false), |t| t.script_sources())
+    }
+
+    /// The programs whose reads are kept (the program filter's programs to show), when the reads
+    /// are followed.
+    pub fn set_read_programs(&self, f: &crate::program_filter::ProgramFilter) {
+        if let Some(r) = &self.reads {
+            r.set_programs(f);
+        }
     }
 
     /// Whether the command line of every process started is known (the kernel trace runs).
@@ -485,7 +563,15 @@ impl Monitor {
             parts.push(lock_text(&s.system));
         }
         match &self.tracer {
-            Some(t) => parts.push(format!("Programs: traced ({})", text::plural(t.event_count(), "kernel event"))),
+            Some(t) => {
+                let (lost, buffers) = t.lost();
+                let mut p = format!("Programs: traced ({}", text::plural(t.event_count(), "kernel event"));
+                if lost > 0 || buffers > 0 {
+                    p.push_str(&format!(", {} lost: the PC is very busy", text::num(lost + buffers)));
+                }
+                p.push(')');
+                parts.push(p);
+            }
             None => parts.push(lock_text(&s.programs)),
         }
         if let Some(v) = s.vault.get() {
@@ -497,7 +583,7 @@ impl Monitor {
             }
             parts.push(t);
         }
-        let dropped = s.dropped.load(Relaxed);
+        let dropped = s.dropped.load(Relaxed) + self.tracer.as_ref().map_or(0, |t| t.notices_lost());
         if dropped > 0 {
             parts.push(format!("{} lost", text::plural(dropped, "event")));
         }
@@ -782,6 +868,10 @@ impl Router {
                 break;
             }
             let Some((_, mut ev)) = self.waiting.pop_front() else { break };
+            // A load the trace reported, with its program
+            if self.shared.traced.already(&ev) {
+                continue;
+            }
             if let Some(t) = &tracer {
                 attribute(t, &mut ev);
             }

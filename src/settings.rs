@@ -102,6 +102,8 @@ pub struct Settings {
     pub live_system: bool,
     /// Live monitor: follow the network activity of each program
     pub live_network: bool,
+    /// Live monitor: follow the files read (the program filter's programs, sensitive files)
+    pub live_reads: bool,
     /// Make a shadow copy of the drives with each snapshot (administrators only).
     pub shadow_copies: bool,
     /// Snapshots read the persistence files of the WSL distributions (which starts them).
@@ -136,6 +138,7 @@ impl Default for Settings {
             live_registry: true,
             live_system: true,
             live_network: true,
+            live_reads: false,
             shadow_copies: false,
             wsl_files: false,
             vault_added: true,
@@ -179,6 +182,7 @@ impl Settings {
                 "live_registry" => s.live_registry = b,
                 "live_system" => s.live_system = b,
                 "live_network" => s.live_network = b,
+                "live_reads" => s.live_reads = b,
                 "shadow_copies" => s.shadow_copies = b,
                 "wsl_files" => s.wsl_files = b,
                 "vault_added" => s.vault_added = b,
@@ -226,6 +230,7 @@ impl Settings {
             b(self.live_system),
             b(self.live_network)
         ));
+        t.push_str(&format!("live_reads={}\r\n", b(self.live_reads)));
         t.push_str(&format!("shadow_copies={}\r\nvault_added={}\r\n", b(self.shadow_copies), b(self.vault_added)));
         t.push_str(&format!("wsl_files={}\r\n", b(self.wsl_files)));
         t.push_str(&format!("bg_notify={}\r\nbg_snapshots={}\r\n", b(self.bg_notify), b(self.bg_snapshots)));

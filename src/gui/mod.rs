@@ -7,8 +7,11 @@ mod diff_view;
 mod folders;
 mod history_view;
 mod actions_ui;
+mod load_view;
 mod network_view;
 mod process_view;
+mod read_view;
+mod script_view;
 mod live;
 mod results;
 mod snapshots;
@@ -542,6 +545,9 @@ impl App {
             self.show_history(crate::history::Target::Path(path.to_string()), vec![folder.to_string()], crate::win::computer_name());
         }
         if let Ok(v) = std::env::var("DELTASCOPE_UI_LIVE") {
+            if v.starts_with("reads") {
+                self.live.follow_reads();
+            }
             self.live.start_now();
             // "network|<program>": the network activity, that program selected
             if let Some(rest) = v.strip_prefix("network-day|") {
@@ -552,6 +558,17 @@ impl App {
             // "processes|<find>": the processes started, filtered
             if let Some(rest) = v.strip_prefix("processes") {
                 self.live.show_processes(rest.trim_start_matches('|'));
+            }
+            // "loads|<find>", "reads|<find>", "scripts|<find>": the DLLs and drivers loaded, the
+            // files read (the option is turned on first), the scripts run
+            if let Some(rest) = v.strip_prefix("loads") {
+                self.live.show_loads(rest.trim_start_matches('|'));
+            }
+            if let Some(rest) = v.strip_prefix("reads") {
+                self.live.show_reads(rest.trim_start_matches('|'));
+            }
+            if let Some(rest) = v.strip_prefix("scripts") {
+                self.live.show_scripts(rest.trim_start_matches('|'));
             }
         }
         if let Ok(p) = std::env::var("DELTASCOPE_UI_PROGRAM") {

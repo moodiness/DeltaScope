@@ -55,6 +55,10 @@ pub const CATEGORIES: &[(&str, &str)] = &[
     ("opened", "Files opened recently"),
     ("shellbags", "Folders opened"),
     ("events", "Important events"),
+    // Seen only by the live monitor, as administrator (its event trace)
+    ("threads", "Threads started in another program"),
+    ("reads", "Sensitive files read"),
+    ("scripts", "Scripts run"),
 ];
 
 /// Properties whose change alone is treated as noise.

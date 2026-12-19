@@ -19,10 +19,10 @@ use crate::model::{ScanProgress, SysItem};
 use crate::rules;
 use crate::win;
 
-/// Watched otherwise (files and registry), or too slow to read again and again (the files hidden
-/// from Windows read the whole master file table; the network use by program copies and opens a
-/// database).
-const NOT_WATCHED: &[&str] = &["files", "registry", "hidden", "srum"];
+/// Watched otherwise (files and registry; threads, reads and scripts come from the event trace),
+/// or too slow to read again and again (the files hidden from Windows read the whole master file
+/// table; the network use by program copies and opens a database).
+const NOT_WATCHED: &[&str] = &["files", "registry", "hidden", "srum", "threads", "reads", "scripts"];
 /// Scanned every FAST_INTERVAL; the other categories every SLOW_INTERVAL.
 const FAST: &[&str] = &["processes", "services", "drivers", "kernel", "ports"];
 const FAST_INTERVAL: Duration = Duration::from_secs(2);

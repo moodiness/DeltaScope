@@ -82,7 +82,7 @@ pub fn run(o: &RecordOptions, r: &Recording, p: &ScanProgress) -> Result<Recorde
         return Err(scan::CANCELLED.into());
     }
 
-    let tracer = Tracer::start(true, true, true, None);
+    let tracer = Tracer::start(etw::TraceOptions { keep_all: true, changes: true, network: true, ..Default::default() });
     let started = win::filetime_now();
     let mut polled = Polled { before: etw::running_processes().iter().map(|p| p.pid).collect(), tree: HashSet::new() };
     p.set_phase(&format!("Starting {}…", name));

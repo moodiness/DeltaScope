@@ -20,6 +20,9 @@ enum LiveView {
     Changes,
     Network,
     Processes,
+    Loads,
+    Reads,
+    Scripts,
 }
 
 pub struct LiveTab {
@@ -36,10 +39,17 @@ pub struct LiveTab {
     registry: bool,
     system: bool,
     network: bool,
+    /// Follow the files read (the program filter's programs, and sensitive files)
+    reads: bool,
+    /// The program filter given to the monitor for the files read
+    read_programs: Option<String>,
     /// The changes, or the network activity per program
     view: LiveView,
     net: super::network_view::NetPane,
     procs: super::process_view::ProcPane,
+    loads: super::load_view::LoadPane,
+    read_pane: super::read_view::ReadPane,
+    scripts: super::script_view::ScriptPane,
     /// Keep copies of new files, and of these patterns.
     vault: bool,
     vault_patterns: Vec<String>,
@@ -72,9 +82,14 @@ impl LiveTab {
             registry: s.live_registry,
             system: s.live_system,
             network: s.live_network,
+            reads: s.live_reads,
+            read_programs: None,
             view: LiveView::Changes,
             net: Default::default(),
             procs: Default::default(),
+            loads: Default::default(),
+            read_pane: Default::default(),
+            scripts: Default::default(),
             vault: s.vault_added,
             vault_patterns: s.vault_patterns.clone(),
             patterns_dialog: None,
@@ -112,6 +127,29 @@ impl LiveTab {
         self.procs.find_later(find);
     }
 
+    /// Shows the DLLs and drivers loaded, filtered with `find` (used by the self-test).
+    pub fn show_loads(&mut self, find: &str) {
+        self.view = LiveView::Loads;
+        self.loads.find_later(find);
+    }
+
+    /// Shows the files read, filtered with `find` (used by the self-test).
+    pub fn show_reads(&mut self, find: &str) {
+        self.view = LiveView::Reads;
+        self.read_pane.find_later(find);
+    }
+
+    /// Shows the scripts run, filtered with `find` (used by the self-test).
+    pub fn show_scripts(&mut self, find: &str) {
+        self.view = LiveView::Scripts;
+        self.scripts.find_later(find);
+    }
+
+    /// Follows the files read from the next start (used by the self-test).
+    pub fn follow_reads(&mut self) {
+        self.reads = true;
+    }
+
     pub fn start_now(&mut self) {
         self.start();
     }
@@ -132,6 +170,7 @@ impl LiveTab {
             system: self.system,
             programs: true,
             network: self.network,
+            reads: self.reads,
             vault: Some(crate::vault::VaultOptions {
                 added: self.vault,
                 patterns: self.vault_patterns.clone(),
@@ -141,6 +180,10 @@ impl LiveTab {
         self.monitor = Some(Monitor::start(o));
         self.net.set(self.monitor.as_ref().and_then(|m| m.network()));
         self.procs.set(self.monitor.as_ref().map(|m| m.processes()), self.monitor.as_ref().is_some_and(|m| m.traces_command_lines()));
+        self.loads.set(self.monitor.as_ref().and_then(|m| m.loads()));
+        self.read_pane.set(self.monitor.as_ref().and_then(|m| m.reads()), self.reads);
+        self.scripts.set(self.monitor.as_ref().and_then(|m| m.scripts()), self.monitor.as_ref().map_or((false, false), |m| m.script_sources()));
+        self.read_programs = None;
         self.started = Some(Instant::now());
         if self.started_ft == 0 {
             self.started_ft = win::filetime_now();
@@ -172,6 +215,11 @@ impl LiveTab {
     pub fn poll(&mut self) {
         let Some(m) = &self.monitor else { return };
         self.status = m.status();
+        // The files read: the programs of the program filter
+        if self.read_programs.as_deref() != Some(self.filters.program.as_str()) {
+            m.set_read_programs(self.filters.programs());
+            self.read_programs = Some(self.filters.program.clone());
+        }
         let needle = self.filters.search.to_lowercase();
         for ev in m.events().try_iter().take(100_000) {
             self.counts.add(&ev.change);
@@ -299,6 +347,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ui.checkbox(&mut l.network, "Network activity").on_hover_text(
                 "Which programs connect to which hosts. As administrator: every packet counted, and the names each program looks up. Otherwise: the connections, read every 2 seconds.",
             );
+            ui.checkbox(&mut l.reads, "Files read").on_hover_text(
+                "As administrator: every file the programs of the program filter read, and the sensitive files (saved passwords and cookies, password vaults, registry hives, SSH and private keys, mailboxes) any program reads. A sensitive file read by a program it does not belong to is a point of interest. It makes the event trace busier.",
+            );
         });
     });
     ui.horizontal(|ui| {
@@ -408,6 +459,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ui.label("Files created, modified, renamed or deleted on every drive, registry values, new processes,");
             ui.label("loaded DLLs and kernel drivers, services, scheduled tasks, open ports, autostart entries…");
             ui.label("And which programs connect to which hosts, with what they send and receive.");
+            ui.label("As administrator: the DLLs and drivers each program loads, the threads started in another program,");
+            ui.label("the scripts that run, and the files programs read (saved passwords, keys…).");
             ui.add_space(4.0);
             ui.label(RichText::new("Install or run a program while watching to see exactly what it does.").weak());
         });
@@ -426,6 +479,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let label = if n == 0 { "Processes started".to_string() } else { format!("Processes started ({})", text::num(n as u64)) };
         ui.selectable_value(&mut l.view, LiveView::Processes, RichText::new(label).strong())
             .on_hover_text("Every program started while watching, with its command line and the program that started it");
+        let n = l.loads.count();
+        let label = if n == 0 { "DLLs and drivers".to_string() } else { format!("DLLs and drivers ({})", text::num(n as u64)) };
+        ui.selectable_value(&mut l.view, LiveView::Loads, RichText::new(label).strong())
+            .on_hover_text("Every DLL each process loaded while watching, and the drivers loaded into the kernel (administrators)");
+        let n = l.read_pane.count();
+        let label = if n == 0 { "Files read".to_string() } else { format!("Files read ({})", text::num(n as u64)) };
+        ui.selectable_value(&mut l.view, LiveView::Reads, RichText::new(label).strong())
+            .on_hover_text("The files the programs of the program filter read, and the sensitive files any program read (option \"Files read\", administrators)");
+        let n = l.scripts.count();
+        let label = if n == 0 { "Scripts".to_string() } else { format!("Scripts ({})", text::num(n as u64)) };
+        ui.selectable_value(&mut l.view, LiveView::Scripts, RichText::new(label).strong())
+            .on_hover_text("PowerShell, VBScript, JScript, macros and .NET code that programs ran, as the antimalware scans saw them (administrators)");
     });
     if l.view == LiveView::Network {
         let running = l.running();
@@ -436,6 +501,24 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if l.view == LiveView::Processes {
         let running = l.running();
         super::process_view::show(ui, &mut l.procs, running);
+        finish(app, msg);
+        return;
+    }
+    if l.view == LiveView::Loads {
+        let running = l.running();
+        super::load_view::show(ui, &mut l.loads, running);
+        finish(app, msg);
+        return;
+    }
+    if l.view == LiveView::Reads {
+        let running = l.running();
+        super::read_view::show(ui, &mut l.read_pane, running, &l.filters.program);
+        finish(app, msg);
+        return;
+    }
+    if l.view == LiveView::Scripts {
+        let running = l.running();
+        super::script_view::show(ui, &mut l.scripts, running);
         finish(app, msg);
         return;
     }
@@ -587,6 +670,7 @@ fn finish(app: &mut App, msg: Option<Result<String, String>>) {
     s.live_registry = l.registry;
     s.live_system = l.system;
     s.live_network = l.network;
+    s.live_reads = l.reads;
     s.vault_added = l.vault;
     if s.vault_patterns != l.vault_patterns {
         s.vault_patterns = l.vault_patterns.clone();
