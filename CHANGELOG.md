@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/moodiness/DeltaScope/compare/v1.1.0...v1.2.0) (2026-12-19)
+
+
+### Features
+
+* build for ARM64 PCs (Windows on ARM) ([c681abd](https://github.com/moodiness/DeltaScope/commit/c681abdc609a9d7aca916c0625b0dc9e3e5f26ff))
+
 ## [1.1.0](https://github.com/moodiness/DeltaScope/compare/v1.0.1...v1.1.0) (2026-12-19)
 
 
