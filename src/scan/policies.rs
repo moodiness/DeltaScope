@@ -1625,6 +1625,7 @@ text.</string>
     }
 
     #[test]
+    #[ignore = "times the reading of this PC's Administrative Templates: cargo test -- --ignored --nocapture templates_of_this_pc"]
     fn templates_of_this_pc() {
         let t = std::time::Instant::now();
         let templates = load_templates();
