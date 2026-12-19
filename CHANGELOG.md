@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.0](https://github.com/moodiness/DeltaScope/compare/v1.3.0...v1.4.0) (2026-12-19)
+
+
+### Features
+
+* **cli:** check for a new version from a terminal ([2fce1d0](https://github.com/moodiness/DeltaScope/commit/2fce1d065c9d9340fb43aa4b2d524193d3a3932a))
+
 ## [1.3.0](https://github.com/moodiness/DeltaScope/compare/v1.2.0...v1.3.0) (2026-12-19)
 
 
