@@ -110,6 +110,11 @@ pub struct Settings {
     pub bg_notify: bool,
     /// Watching in the background: a snapshot each day.
     pub bg_snapshots: bool,
+    /// Check for a new version of DeltaScope at start, once a day: None until the user answered.
+    pub update_check: Option<bool>,
+    /// When it was last checked (FILETIME), and the latest version found then ("1.3.0").
+    pub update_checked: u64,
+    pub update_latest: String,
 }
 
 impl Default for Settings {
@@ -131,6 +136,9 @@ impl Default for Settings {
             vault_patterns: Vec::new(),
             bg_notify: true,
             bg_snapshots: true,
+            update_check: None,
+            update_checked: 0,
+            update_latest: String::new(),
         }
     }
 }
@@ -169,6 +177,9 @@ impl Settings {
                 "vault_pattern" => s.vault_patterns.push(v.to_string()),
                 "bg_notify" => s.bg_notify = b,
                 "bg_snapshots" => s.bg_snapshots = b,
+                "update_check" => s.update_check = Some(b),
+                "update_checked" => s.update_checked = v.parse().unwrap_or(0),
+                "update_latest" => s.update_latest = v.to_string(),
                 _ => {}
             }
         }
@@ -207,6 +218,9 @@ impl Settings {
         ));
         t.push_str(&format!("shadow_copies={}\r\nvault_added={}\r\n", b(self.shadow_copies), b(self.vault_added)));
         t.push_str(&format!("bg_notify={}\r\nbg_snapshots={}\r\n", b(self.bg_notify), b(self.bg_snapshots)));
+        if let Some(check) = self.update_check {
+            t.push_str(&format!("update_check={}\r\nupdate_checked={}\r\nupdate_latest={}\r\n", b(check), self.update_checked, self.update_latest));
+        }
         for p in self.vault_patterns.iter().map(|p| p.trim()).filter(|p| !p.is_empty()) {
             t.push_str(&format!("vault_pattern={}\r\n", p));
         }

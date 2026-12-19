@@ -14,6 +14,11 @@ to install. `SHA256SUMS`, next to the zips, gives their SHA-256, which `Get-File
 PowerShell. The programs are not signed: the first time, Windows SmartScreen may say that it
 protected the PC; "More info", then "Run anyway", starts them.
 
+New versions: at its first start, the window asks whether to check once a day for one. DeltaScope
+then asks GitHub (api.github.com) for the number of the latest version, nothing else, and points
+to its page when it is newer; it downloads and installs nothing. "Check once a day" and "Check for
+a new version", in the ☰ menu, change this or check at once.
+
 ## What it does
 
 - **Snapshots** of the whole PC, compared later with another snapshot or with the current state.
@@ -155,8 +160,9 @@ protected the PC; "More info", then "Run anyway", starts them.
 - **Known vulnerable and malicious drivers**: the security check, comparisons and the live monitor
   flag drivers, loaded kernel modules and `.sys` files whose SHA-256 or Authenticode hash is in the
   LOLDrivers list. The list is built in; `DeltaScope-cli update-driver-list` or the Update button
-  (in the Snapshots tab and above each security check) downloads the latest one, and that is the
-  only time DeltaScope goes online. The window points out a list not updated for 30 days.
+  (in the Snapshots tab and above each security check) downloads the latest one. DeltaScope goes
+  online only then, and for the check for new versions if you allow it (see Download). The window
+  points out a list not updated for 30 days.
 - **Watching in the background**, from an icon in the notification area: a log of the changes per
   day (30 days kept), copies of new files, a notification for each point of interest, and a
   snapshot each day (the last 7 kept). It can start with Windows (an option, for your account only).

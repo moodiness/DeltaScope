@@ -35,6 +35,7 @@ mod proclog;
 mod textdiff;
 mod timeline;
 mod undo;
+mod update;
 mod usn;
 mod vault;
 mod win;

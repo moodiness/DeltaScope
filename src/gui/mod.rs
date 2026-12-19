@@ -22,7 +22,7 @@ use eframe::egui::{self, Color32, RichText};
 
 use crate::model::{ChangeKind, CompareResult, ScanProgress};
 use crate::settings::{self, Settings};
-use crate::{text, win};
+use crate::{text, update, win};
 
 /// Opens the window; `open`: a snapshot file to open in it.
 pub fn run(open: Option<String>) {
@@ -51,6 +51,7 @@ pub fn run(open: Option<String>) {
     }
 }
 
+const UPDATE_CHECK_HOVER: &str = "Asks GitHub for the number of the latest version of DeltaScope; nothing is downloaded or installed.";
 const RESTART_AS_ADMIN: &str = "Restart as administrator";
 const RESTART_AS_ADMIN_HOVER: &str = "Reads protected folders and registry keys, and reads files much faster (NTFS master file table).";
 
@@ -192,9 +193,10 @@ pub fn button_fill(ui: &egui::Ui) -> Color32 {
     }
 }
 
-/// The list of known vulnerable drivers in use, with the button that downloads the latest one (the
-/// only time DeltaScope goes online). A list not updated for more than STALE_DAYS days is pointed
-/// out. True when the button was clicked: the caller then starts `App::update_driver_list`.
+/// The list of known vulnerable drivers in use, with the button that downloads the latest one
+/// (DeltaScope goes online only then, and for the check for new versions the user agreed to). A
+/// list not updated for more than STALE_DAYS days is pointed out. True when the button was
+/// clicked: the caller then starts `App::update_driver_list`.
 pub fn driver_list(ui: &mut egui::Ui) -> bool {
     let list = crate::loldrivers::current();
     let text = format!("Known vulnerable drivers: {}", list.describe());
@@ -249,6 +251,13 @@ fn shell_open(verb: &str, file: &str, args: &str) -> Result<(), String> {
 
 pub fn open_file(path: &str) -> Result<(), String> {
     shell_open("open", path, "")
+}
+
+/// Opens a web page in the default browser, through Explorer: the browser then never runs as
+/// administrator, even when DeltaScope does.
+pub fn open_url(url: &str) -> Result<(), String> {
+    let explorer = format!(r"{}\explorer.exe", win::windows_dir());
+    std::process::Command::new(explorer).arg(url).spawn().map(|_| ()).map_err(|e| format!("Cannot open {}: {}", url, e))
 }
 
 /// Shows a file or folder in Explorer, or its nearest existing parent.
@@ -368,6 +377,13 @@ struct Shot {
     requested: bool,
 }
 
+/// The check for a new version running in the background. `asked`: the user asked for it, and is
+/// told its result even when there is nothing new.
+struct UpdateCheck {
+    rx: Receiver<Result<update::Version, String>>,
+    asked: bool,
+}
+
 pub struct App {
     pub settings: Settings,
     shot: Option<Shot>,
@@ -381,6 +397,9 @@ pub struct App {
     toast: Option<Toast>,
     history: Option<history_view::HistoryView>,
     diff: Option<diff_view::DiffView>,
+    update_check: Option<UpdateCheck>,
+    /// A newer version of DeltaScope, until the user closes its bar.
+    new_version: Option<update::Version>,
 }
 
 impl App {
@@ -402,9 +421,71 @@ impl App {
             history: None,
             diff: None,
             toast: None,
+            update_check: None,
+            new_version: None,
         };
         app.self_test();
+        app.daily_update_check(&cc.egui_ctx);
         app
+    }
+
+    /// The check for a new version at start, once a day, when the user agreed to it; in between,
+    /// the version the last check found.
+    fn daily_update_check(&mut self, ctx: &egui::Context) {
+        if self.settings.update_check != Some(true) {
+            return;
+        }
+        if update::due(self.settings.update_checked, win::filetime_now()) {
+            self.check_for_update(ctx, false);
+        } else {
+            self.new_version = update::parse(&self.settings.update_latest).filter(|&v| v > update::current());
+        }
+    }
+
+    /// Asks GitHub for the latest version, in the background; `asked`: by the user.
+    fn check_for_update(&mut self, ctx: &egui::Context, asked: bool) {
+        if self.update_check.is_some() {
+            return;
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("update check".into())
+            .spawn(move || {
+                let _ = tx.send(update::latest());
+                ctx.request_repaint();
+            })
+            .expect("thread");
+        self.update_check = Some(UpdateCheck { rx, asked });
+    }
+
+    fn poll_update_check(&mut self) {
+        let Some(check) = &self.update_check else { return };
+        let result = match check.rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("the check stopped unexpectedly".into()),
+        };
+        let asked = check.asked;
+        self.update_check = None;
+        match result {
+            Ok(latest) => {
+                self.settings.update_checked = win::filetime_now();
+                self.settings.update_latest = update::text(latest);
+                self.settings.save();
+                if latest > update::current() {
+                    self.new_version = Some(latest);
+                    if asked {
+                        self.info(format!("DeltaScope {} is out.", update::text(latest)));
+                    }
+                } else if asked {
+                    self.info(format!("No newer version: the latest is DeltaScope {}.", update::text(latest)));
+                }
+            }
+            // The check at start fails quietly (no Internet...): it is made again at the next start
+            Err(e) if asked => self.error(format!("Cannot check for a new version: {}.", e)),
+            Err(_) => {}
+        }
     }
 
     fn self_test(&mut self) {
@@ -735,7 +816,7 @@ impl App {
                     let admin = win::is_admin();
                     let state = if admin { "Administrator" } else { RESTART_AS_ADMIN };
                     let beside = button_width(ui, "☰") + button_width(ui, state) <= ui.available_width();
-                    ui.menu_button("☰", |ui| self.menu(ui, !beside && !admin)).response.on_hover_text("Noise rules, alert rules, data folder");
+                    ui.menu_button("☰", |ui| self.menu(ui, !beside && !admin)).response.on_hover_text("Noise rules, alert rules, data folder, new versions");
                     if beside {
                         if admin {
                             ui.label(RichText::new(state).color(Color32::from_rgb(87, 201, 110)));
@@ -783,6 +864,77 @@ impl App {
                 self.restart_elevated(ui.ctx());
             }
         }
+        ui.separator();
+        if let Some(v) = self.new_version {
+            if ui.button(format!("⬆ DeltaScope {} is out", update::text(v))).on_hover_text(update::release_page(v)).clicked() {
+                ui.close();
+                self.open_release_page(v);
+            }
+        }
+        let checking = self.update_check.is_some();
+        let label = if checking { "Checking for a new version…" } else { "Check for a new version" };
+        if ui.add_enabled(!checking, egui::Button::new(label)).on_hover_text(UPDATE_CHECK_HOVER).clicked() {
+            ui.close();
+            self.check_for_update(ui.ctx(), true);
+        }
+        let mut daily = self.settings.update_check == Some(true);
+        if ui.checkbox(&mut daily, "Check once a day").on_hover_text(UPDATE_CHECK_HOVER).changed() {
+            self.settings.update_check = Some(daily);
+            self.settings.save();
+            self.daily_update_check(ui.ctx());
+        }
+    }
+
+    fn open_release_page(&mut self, v: update::Version) {
+        if let Err(e) = open_url(&update::release_page(v)) {
+            self.error(e);
+        }
+    }
+
+    /// Below the top bar: whether to check for new versions, until the user answered, then the
+    /// new version when there is one.
+    fn update_bar(&mut self, ui: &mut egui::Ui) {
+        if self.settings.update_check.is_none() {
+            let mut answer = None;
+            egui::Panel::top("update").show(ui, |ui| {
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("ℹ").color(accent(ui)));
+                    ui.label("Check once a day whether a new version of DeltaScope is out? It only asks GitHub for the number of the latest version: nothing is downloaded or installed.");
+                    if ui.button("Check once a day").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Do not check").clicked() {
+                        answer = Some(false);
+                    }
+                });
+                ui.add_space(2.0);
+            });
+            if let Some(a) = answer {
+                self.settings.update_check = Some(a);
+                self.settings.save();
+                self.daily_update_check(ui.ctx());
+            }
+            return;
+        }
+        let Some(v) = self.new_version else { return };
+        let mut close = false;
+        egui::Panel::top("update").show(ui, |ui| {
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("⬆ DeltaScope {} is out (this one is {}).", update::text(v), env!("CARGO_PKG_VERSION"))).color(accent(ui)));
+                if ui.button("Open its page").on_hover_text(update::release_page(v)).clicked() {
+                    self.open_release_page(v);
+                }
+                if ui.small_button("✕").on_hover_text("Hides this until DeltaScope starts again").clicked() {
+                    close = true;
+                }
+            });
+            ui.add_space(2.0);
+        });
+        if close {
+            self.new_version = None;
+        }
     }
 
     fn restart_elevated(&mut self, ctx: &egui::Context) {
@@ -823,8 +975,10 @@ impl eframe::App for App {
         let ctx = &ui.ctx().clone();
         self.poll_shot(ctx);
         self.poll_job();
+        self.poll_update_check();
         self.live.poll();
         self.top_bar(ui);
+        self.update_bar(ui);
         self.toast_bar(ui);
         // A snapshot dropped on the window opens
         let dropped = ctx.input(|i| {

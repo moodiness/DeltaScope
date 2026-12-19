@@ -18,7 +18,8 @@ reproduce it. A snapshot holds the details of a PC: attach one only if you can s
 
 DeltaScope reads the whole PC, often as administrator, and opens files that come from elsewhere:
 snapshots taken on other PCs, a `drivers.json` downloaded beforehand, the list of drivers it
-downloads from www.loldrivers.io. A vulnerability is, for example:
+downloads from www.loldrivers.io, the answer of GitHub when it checks for a new version. A
+vulnerability is, for example:
 
 - a snapshot or a list of drivers that makes DeltaScope run code, or write where it should not;
 - an HTML report that runs a script coming from the data it shows;
