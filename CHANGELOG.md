@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.0](https://github.com/moodiness/DeltaScope/compare/v1.0.1...v1.1.0) (2026-12-19)
+
+
+### Features
+
+* show the driver list update above each security check and flag an old list ([caf077c](https://github.com/moodiness/DeltaScope/commit/caf077c849da47fd3e966b2f5f782b322601f736))
+
 ## [1.0.1](https://github.com/moodiness/DeltaScope/compare/v1.0.0...v1.0.1) (2026-12-19)
 
 
