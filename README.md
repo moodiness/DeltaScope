@@ -385,3 +385,9 @@ The list of vulnerable and malicious drivers comes from the LOLDrivers project
 (https://www.loldrivers.io), under the Apache License 2.0: see `assets/loldrivers-LICENSE.txt`.
 `assets/loldrivers.txt` is the list built in; `DeltaScope-cli update-driver-list` saves the latest
 one in the same format, as `loldrivers.txt` in the data folder.
+
+## License
+
+DeltaScope is licensed under either of the Apache License, Version 2.0 (`LICENSE-APACHE`) or the
+MIT license (`LICENSE-MIT`), at your option. Unless you say otherwise, any contribution you submit
+for inclusion in DeltaScope is licensed the same way, without any other terms or conditions.

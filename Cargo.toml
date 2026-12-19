@@ -3,6 +3,7 @@ name = "deltascope"
 version = "1.0.0"
 edition = "2021"
 description = "DeltaScope: Windows system change tracker (snapshots, comparison, live monitoring)"
+license = "MIT OR Apache-2.0"
 build = "build.rs"
 publish = false
 default-run = "DeltaScope"
