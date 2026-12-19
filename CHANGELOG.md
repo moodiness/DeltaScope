@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.5.0](https://github.com/moodiness/DeltaScope/compare/v1.4.0...v1.5.0) (2026-12-19)
+
+
+### Features
+
+* compare permissions, read the EFI system partition and flag dates set back on changed files ([1796b76](https://github.com/moodiness/DeltaScope/commit/1796b7600708d3951ca3adf00cfd5eec49335a05))
+* **monitor:** trace DLL and driver loads, threads started in another program, files read and scripts run ([51e643d](https://github.com/moodiness/DeltaScope/commit/51e643df251e8c7308fbb5f64857711c3917a203))
+* read Amcache, SRUM, ShellBags, more event kinds and Sysmon in snapshots ([10c2086](https://github.com/moodiness/DeltaScope/commit/10c2086116e07ab91babb72161257e63cf71ec00))
+* trace WSL distributions, file system filters, saved credentials, code in memory and trust providers ([4e55fa1](https://github.com/moodiness/DeltaScope/commit/4e55fa1024cdfd17cde1622978fe4b4364aaffa7))
+
 ## [1.4.0](https://github.com/moodiness/DeltaScope/compare/v1.3.0...v1.4.0) (2026-12-19)
 
 
