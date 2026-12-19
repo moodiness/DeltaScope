@@ -1,0 +1,35 @@
+# Keeps a release pull request up to date from the commit messages (Conventional Commits): it sets
+# the next version in Cargo.toml and Cargo.lock and adds its changes to CHANGELOG.md. Merging it
+# tags the version and creates the GitHub release; the Build workflow then builds the programs on
+# that tag, runs the tests and adds them to the release.
+name: Release Please
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: write
+  # To start the Build workflow on the new tag
+  actions: write
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    name: Prepare or publish the release
+    runs-on: ubuntu-latest
+    steps:
+      - id: release
+        uses: googleapis/release-please-action@v5
+
+      # A tag made with the workflow's token starts no workflow by itself: start the build on it
+      - name: Build the release
+        if: steps.release.outputs.release_created == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag_name }}
+        run: gh workflow run build.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"

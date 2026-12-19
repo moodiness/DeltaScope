@@ -374,10 +374,18 @@ released ones link the C runtime statically, so that they run without the Visual
 redistributable: to build them the same way, set `$env:RUSTFLAGS = "-C target-feature=+crt-static"`
 in PowerShell first.
 
-On GitHub, `.github/workflows/build.yml` builds both programs and runs the tests on every push to
-the main branch, on pull requests and on demand. Each run keeps the programs and this README as
-the artifact "DeltaScope-windows-x64". Pushing a tag named after the version in `Cargo.toml`
-(`v1.0.0`) also publishes them as a release.
+On GitHub, `.github/workflows/build.yml` builds both programs and runs the tests (`cargo test
+--lib`) on every push to the main branch, on pull requests and on demand. Each run keeps the
+programs, this README and the licenses as the artifact "DeltaScope-windows-x64".
+
+Releases come from the commit messages, written as Conventional Commits (`feat: ...`, `fix: ...`):
+Release Please keeps a pull request open that sets the next version in `Cargo.toml` and
+`Cargo.lock` and adds the changes to `CHANGELOG.md`. Merging it tags the version and creates the
+release, to which the Build workflow adds `DeltaScope-<version>-windows-x64.zip` (the programs,
+this README and the licenses) with its SHA-256 in `SHA256SUMS`. A tag pushed by hand (`v` followed
+by the version in `Cargo.toml`) is published the same way. The version that the programs show and
+that their properties give comes from `Cargo.toml` alone. Dependabot proposes the updates of the
+dependencies and of the actions every week.
 
 ## Credits
 

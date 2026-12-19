@@ -1,8 +1,10 @@
 # Builds DeltaScope.exe and DeltaScope-cli.exe on GitHub's Windows machines and runs the tests: on
 # every push to main (or master), on pull requests, and on demand (Actions > Build > Run workflow).
-# The programs and the README are kept with each run, as the artifact "DeltaScope-windows-x64".
-# Pushing a tag named after the version (v1.0.0) also publishes them as a GitHub release, once the
-# tests pass and the tag matches the version in Cargo.toml.
+# The programs, the README and the licenses are kept with each run, as the artifact
+# "DeltaScope-windows-x64".
+# On a version tag (v1.0.0), pushed by hand or started by the Release Please workflow, once the
+# tests pass and the tag matches the version in Cargo.toml, the release gets them as
+# DeltaScope-<version>-windows-x64.zip, with its SHA-256 in SHA256SUMS.
 name: Build
 
 on:
@@ -63,7 +65,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/DeltaScope.exe, target/release/DeltaScope-cli.exe, README.md -Destination dist
+          $files = 'target/release/DeltaScope.exe', 'target/release/DeltaScope-cli.exe', 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'assets/loldrivers-LICENSE.txt'
+          Copy-Item $files -Destination dist
 
       - name: Keep the programs
         uses: actions/upload-artifact@v7
@@ -106,8 +109,24 @@ jobs:
           name: DeltaScope-windows-x64
           path: dist
 
+      - name: Package
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          zip="DeltaScope-${TAG#v}-windows-x64.zip"
+          (cd dist && zip -9 -X "../$zip" -- *)
+          sha256sum "$zip" > SHA256SUMS
+          cat SHA256SUMS
+
+      # Release Please has made the release already; a tag pushed by hand gets a new one
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "DeltaScope $TAG" --generate-notes
+        run: |
+          files=(DeltaScope-*-windows-x64.zip SHA256SUMS)
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --title "DeltaScope $TAG" --generate-notes
+          fi
