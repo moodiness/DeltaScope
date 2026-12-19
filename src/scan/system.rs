@@ -2926,8 +2926,16 @@ mod tests {
                 check("error control", format!("{:?}", r.error_control), format!("{:?}", c.error_control));
                 check("group", format!("{:?}", r.group), format!("{:?}", c.group));
                 check("depends on", format!("{:?}", r.depends_on), format!("{:?}", c.depends_on));
-                // Items keep their properties trimmed
-                check("display name", format!("{:?}", registry_display_name(&k, &s.name)), format!("{:?}", s.display.trim()));
+                // Items keep their properties trimmed. For a name in the resources of a file that is
+                // gone (left behind by a removed component), the registry gives the service name
+                // while the manager remembers the name
+                let raw = k.string("DisplayName").unwrap_or_default();
+                let gone = raw.strip_prefix('@').filter(|r| !r.contains(';')).and_then(|r| r.rsplit_once(',')).is_some_and(|(file, id)| {
+                    id.trim().starts_with('-') && indirect_string(&raw).is_none() && !std::path::Path::new(&crate::win::expand_env(file.trim())).exists()
+                });
+                if !gone {
+                    check("display name", format!("{:?}", registry_display_name(&k, &s.name)), format!("{:?}", s.display.trim()));
+                }
             }
         }
         println!("{} services and drivers compared", n);
