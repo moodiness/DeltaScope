@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <!-- The version below is set by build.rs from Cargo.toml -->
-  <assemblyIdentity type="win32" name="DeltaScope" version="@VERSION@" processorArchitecture="amd64"/>
+  <!-- The version and the processor below are set by build.rs: from Cargo.toml, and for the target -->
+  <assemblyIdentity type="win32" name="DeltaScope" version="@VERSION@" processorArchitecture="@ARCH@"/>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>

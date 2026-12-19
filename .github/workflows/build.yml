@@ -1,10 +1,12 @@
-# Builds DeltaScope.exe and DeltaScope-cli.exe on GitHub's Windows machines and runs the tests: on
-# every push to main (or master), on pull requests, and on demand (Actions > Build > Run workflow).
-# The programs, the README and the licenses are kept with each run, as the artifact
-# "DeltaScope-windows-x64".
+# Builds DeltaScope.exe and DeltaScope-cli.exe for x64 and ARM64 PCs on GitHub's Windows machines,
+# each on a machine of its processor, and runs the tests on both: on every push to main (or
+# master), on pull requests, and on demand (Actions > Build > Run workflow). The programs, the
+# README and the licenses are kept with each run, as the artifacts "DeltaScope-windows-x64" and
+# "DeltaScope-windows-arm64".
 # On a version tag (v1.0.0), pushed by hand or started by the Release Please workflow, once the
 # tests pass and the tag matches the version in Cargo.toml, the release gets them as
-# DeltaScope-<version>-windows-x64.zip, with its SHA-256 in SHA256SUMS.
+# DeltaScope-<version>-windows-x64.zip and DeltaScope-<version>-windows-arm64.zip, with their
+# SHA-256 in SHA256SUMS.
 name: Build
 
 on:
@@ -29,8 +31,17 @@ env:
 
 jobs:
   build:
-    name: Build the programs
-    runs-on: windows-latest
+    name: Build the programs (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # machine: the processor in the programs' PE header
+          - { arch: x64, target: x86_64-pc-windows-msvc, runner: windows-latest, machine: '8664' }
+          - { arch: arm64, target: aarch64-pc-windows-msvc, runner: windows-11-arm, machine: 'AA64' }
+    runs-on: ${{ matrix.runner }}
+    env:
+      OUT: target/${{ matrix.target }}/release
     steps:
       # The files exactly as committed: Git on Windows would turn their line ends into CRLF
       - name: Keep line ends as committed
@@ -40,22 +51,29 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Reuse compiled dependencies
         uses: Swatinem/rust-cache@v2
 
       - name: Build
-        run: cargo build --release --locked
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       # build.rs embeds the icon and the version information only when it finds the Windows SDK's
-      # rc.exe: programs without them are not kept
+      # rc.exe: programs without them are not kept, nor programs made for another processor
       - name: Check the version information
         shell: pwsh
+        env:
+          MACHINE: ${{ matrix.machine }}
         run: |
           foreach ($exe in 'DeltaScope.exe', 'DeltaScope-cli.exe') {
-            $v = (Get-Item "target/release/$exe").VersionInfo
+            $v = (Get-Item "$env:OUT/$exe").VersionInfo
             if ($v.ProductName -ne 'DeltaScope') { throw "$exe has no version information: rc.exe was not found" }
-            "$exe $($v.FileVersion)"
+            $b = [IO.File]::ReadAllBytes("$env:OUT/$exe")
+            $machine = '{0:X4}' -f [BitConverter]::ToUInt16($b, [BitConverter]::ToInt32($b, 0x3C) + 4)
+            if ($machine -ne $env:MACHINE) { throw "$exe is made for the processor $machine, not $env:MACHINE" }
+            "$exe $($v.FileVersion), processor $machine"
           }
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$($v.FileVersion)") {
             throw "The tag $env:GITHUB_REF_NAME does not match the version in Cargo.toml ($($v.FileVersion))"
@@ -65,19 +83,25 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          $files = 'target/release/DeltaScope.exe', 'target/release/DeltaScope-cli.exe', 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'assets/loldrivers-LICENSE.txt'
+          $files = "$env:OUT/DeltaScope.exe", "$env:OUT/DeltaScope-cli.exe", 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'assets/loldrivers-LICENSE.txt'
           Copy-Item $files -Destination dist
 
       - name: Keep the programs
         uses: actions/upload-artifact@v7
         with:
-          name: DeltaScope-windows-x64
+          name: DeltaScope-windows-${{ matrix.arch }}
           path: dist/
           if-no-files-found: error
 
   test:
-    name: Run the tests
-    runs-on: windows-latest
+    name: Run the tests (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, target: x86_64-pc-windows-msvc, runner: windows-latest }
+          - { arch: arm64, target: aarch64-pc-windows-msvc, runner: windows-11-arm }
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Keep line ends as committed
         run: git config --global core.autocrlf false
@@ -86,6 +110,8 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Reuse compiled dependencies
         uses: Swatinem/rust-cache@v2
@@ -93,7 +119,7 @@ jobs:
       # GitHub's machines run as administrator, without User Account Control. The tests that need
       # the user's own PC, or change it (a firewall rule...), are marked #[ignore] and do not run.
       - name: Test
-        run: cargo test --release --locked --lib
+        run: cargo test --release --locked --lib --target ${{ matrix.target }}
 
   release:
     name: Publish the release
@@ -103,19 +129,22 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Each artifact in its folder: dist/DeltaScope-windows-x64, dist/DeltaScope-windows-arm64
       - name: Get the programs
         uses: actions/download-artifact@v8
         with:
-          name: DeltaScope-windows-x64
+          pattern: DeltaScope-windows-*
           path: dist
 
       - name: Package
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          zip="DeltaScope-${TAG#v}-windows-x64.zip"
-          (cd dist && zip -9 -X "../$zip" -- *)
-          sha256sum "$zip" > SHA256SUMS
+          for dir in dist/DeltaScope-windows-*; do
+            zip="DeltaScope-${TAG#v}-windows-${dir##*-}.zip"
+            (cd "$dir" && zip -9 -X "../../$zip" -- *)
+          done
+          sha256sum DeltaScope-*.zip > SHA256SUMS
           cat SHA256SUMS
 
       # Release Please has made the release already; a tag pushed by hand gets a new one
@@ -124,7 +153,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          files=(DeltaScope-*-windows-x64.zip SHA256SUMS)
+          files=(DeltaScope-*-windows-*.zip SHA256SUMS)
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
           else

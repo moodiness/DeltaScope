@@ -1,6 +1,7 @@
 // Embeds into the executables (DeltaScope.exe, DeltaScope-cli.exe and the test runners):
 // - app.manifest (DPI awareness, long paths, Windows 10/11 compatibility), with the version of
-//   Cargo.toml in place of @VERSION@;
+//   Cargo.toml in place of @VERSION@ and the processor of the target (x64 or ARM64) in place of
+//   @ARCH@;
 // - into the programs, an icon and version information, when the Windows SDK resource compiler
 //   (rc.exe) is found.
 use std::env;
@@ -18,10 +19,20 @@ fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let source = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("app.manifest");
     let text = fs::read_to_string(&source).expect("cannot read app.manifest");
-    assert!(text.contains("@VERSION@"), "app.manifest: its version must be @VERSION@, which build.rs replaces");
+    assert!(
+        text.contains("@VERSION@") && text.contains("@ARCH@"),
+        "app.manifest: its version must be @VERSION@ and its processorArchitecture @ARCH@, which build.rs replaces"
+    );
     let (a, b, c) = version();
+    let arch = match env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default().as_str() {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "x86" => "x86",
+        other => panic!("app.manifest: no processorArchitecture for {}", other),
+    };
     let manifest = out.join("app.manifest");
-    fs::write(&manifest, text.replace("@VERSION@", &format!("{}.{}.{}.0", a, b, c))).expect("cannot write the manifest");
+    let text = text.replace("@VERSION@", &format!("{}.{}.{}.0", a, b, c)).replace("@ARCH@", arch);
+    fs::write(&manifest, text).expect("cannot write the manifest");
     // The tests run with the manifest of the programs
     println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
     println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
@@ -45,15 +56,17 @@ fn version() -> (u32, u32, u32) {
     (v.first().copied().unwrap_or(0), v.get(1).copied().unwrap_or(0), v.get(2).copied().unwrap_or(0))
 }
 
-/// The newest x64 rc.exe of the Windows 10/11 SDK.
+/// The rc.exe of the newest Windows 10/11 SDK: the one made for this PC's processor (ARM64), else
+/// the x64 one. Its .res files are the same whatever the processor of the programs.
 fn find_rc() -> Option<PathBuf> {
     let base = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let host = if env::var("HOST").unwrap_or_default().starts_with("aarch64") { "arm64" } else { "x64" };
     let mut best: Option<(Vec<u32>, PathBuf)> = None;
     for e in fs::read_dir(base).ok()?.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         let ver: Vec<u32> = name.split('.').filter_map(|p| p.parse().ok()).collect();
-        let rc = e.path().join("x64").join("rc.exe");
-        if ver.len() == 4 && rc.is_file() && best.as_ref().is_none_or(|(v, _)| ver > *v) {
+        let rc = [host, "x64"].iter().map(|d| e.path().join(d).join("rc.exe")).find(|p| p.is_file());
+        if let Some(rc) = rc.filter(|_| ver.len() == 4 && best.as_ref().is_none_or(|(v, _)| ver > *v)) {
             best = Some((ver, rc));
         }
     }

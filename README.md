@@ -7,11 +7,12 @@ DLLs, ports, certificates and more. Portable, no installation: `DeltaScope.exe` 
 ## Download
 
 The latest version is on [the releases page](https://github.com/moodiness/DeltaScope/releases/latest).
-Download `DeltaScope-<version>-windows-x64.zip` (Windows 10 or 11, 64-bit), extract it anywhere
-and start `DeltaScope.exe`, or `DeltaScope-cli.exe` from a terminal: there is nothing to install.
-`SHA256SUMS`, next to the zip, gives its SHA-256, which `Get-FileHash` shows in PowerShell. The
-programs are not signed: the first time, Windows SmartScreen may say that it protected the PC;
-"More info", then "Run anyway", starts them.
+Download `DeltaScope-<version>-windows-x64.zip` (Windows 10 or 11, 64-bit), or
+`DeltaScope-<version>-windows-arm64.zip` for a PC with an ARM processor (Snapdragon...), extract
+it anywhere and start `DeltaScope.exe`, or `DeltaScope-cli.exe` from a terminal: there is nothing
+to install. `SHA256SUMS`, next to the zips, gives their SHA-256, which `Get-FileHash` shows in
+PowerShell. The programs are not signed: the first time, Windows SmartScreen may say that it
+protected the PC; "More info", then "Run anyway", starts them.
 
 ## What it does
 
@@ -379,23 +380,28 @@ Rust (MSVC toolchain) and the Visual Studio Build Tools:
 cargo build --release
 ```
 
-The programs are `target\release\DeltaScope.exe` and `target\release\DeltaScope-cli.exe`. The
-released ones link the C runtime statically, so that they run without the Visual C++
-redistributable: to build them the same way, set `$env:RUSTFLAGS = "-C target-feature=+crt-static"`
-in PowerShell first.
+The programs are `target\release\DeltaScope.exe` and `target\release\DeltaScope-cli.exe`, for the
+processor of the PC that builds them. The released ones link the C runtime statically, so that
+they run without the Visual C++ redistributable: to build them the same way, set
+`$env:RUSTFLAGS = "-C target-feature=+crt-static"` in PowerShell first. For an ARM PC from an x64
+one: the Visual Studio component "MSVC ARM64 build tools", `rustup target add
+aarch64-pc-windows-msvc`, then `cargo build --release --target aarch64-pc-windows-msvc` (the
+programs are then in `target\aarch64-pc-windows-msvc\release`).
 
-On GitHub, `.github/workflows/build.yml` builds both programs and runs the tests (`cargo test
---lib`) on every push to the main branch, on pull requests and on demand. Each run keeps the
-programs, this README and the licenses as the artifact "DeltaScope-windows-x64".
+On GitHub, `.github/workflows/build.yml` builds both programs for x64 and ARM64, each on a machine
+of its processor, and runs the tests (`cargo test --lib`) on both, on every push to the main
+branch, on pull requests and on demand. Each run keeps the programs, this README and the licenses
+as the artifacts "DeltaScope-windows-x64" and "DeltaScope-windows-arm64".
 
 Releases come from the commit messages, written as Conventional Commits (`feat: ...`, `fix: ...`):
 Release Please keeps a pull request open that sets the next version in `Cargo.toml` and
 `Cargo.lock` and adds the changes to `CHANGELOG.md`. Merging it tags the version and creates the
-release, to which the Build workflow adds `DeltaScope-<version>-windows-x64.zip` (the programs,
-this README and the licenses) with its SHA-256 in `SHA256SUMS`. A tag pushed by hand (`v` followed
-by the version in `Cargo.toml`) is published the same way. The version that the programs show and
-that their properties give comes from `Cargo.toml` alone. Dependabot proposes the updates of the
-dependencies and of the actions every week.
+release, to which the Build workflow adds `DeltaScope-<version>-windows-x64.zip` and
+`DeltaScope-<version>-windows-arm64.zip` (the programs, this README and the licenses) with their
+SHA-256 in `SHA256SUMS`. A tag pushed by hand (`v` followed by the version in `Cargo.toml`) is
+published the same way. The version that the programs show and that their properties give comes
+from `Cargo.toml` alone. Dependabot proposes the updates of the dependencies and of the actions
+every week.
 
 ## Credits
 
