@@ -7,7 +7,8 @@
 //! [`read_events`] turns each query into an XPath filter ([`build_xpath`]), runs it against the
 //! local event log service newest first (`EvtQuery`, then `EvtNext` in batches), renders each
 //! event as XML (`EvtRender`) and extracts the fields the tool needs into an [`EventRecord`]
-//! ([`parse_event_xml`]).
+//! ([`parse_event_xml`]). [`read_events_in_file`] runs the same queries on a saved log file
+//! (.evtx), such as the copy of a log found in a shadow copy.
 //!
 //! # Privileges and side effects
 //!
@@ -48,7 +49,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_TIMEOUT,
 };
 use windows_sys::Win32::System::EventLog::{
-    EvtClose, EvtNext, EvtQuery, EvtQueryChannelPath, EvtQueryReverseDirection, EvtRender,
+    EvtClose, EvtNext, EvtQuery, EvtQueryChannelPath, EvtQueryFilePath, EvtQueryReverseDirection, EvtRender,
     EvtRenderEventXml, EVT_HANDLE,
 };
 
@@ -107,6 +108,24 @@ pub struct EventScan {
 /// events read until then and reports the error as well. Identical problems are listed once.
 /// A query with `max == 0` reads nothing but still reports a missing or forbidden channel.
 pub fn read_events(queries: &[EventQuery], days: u32) -> EventScan {
+    read_from(Source::Channel, queries, days)
+}
+
+/// The events of the last `days` days in a saved log file (.evtx), as [`read_events`] reads them
+/// from the logs of this PC. Every query runs on the file: give only the queries of the log it was
+/// saved from (the events keep the name of their log, from the file).
+pub fn read_events_in_file(file: &str, queries: &[EventQuery], days: u32) -> EventScan {
+    read_from(Source::File(file), queries, days)
+}
+
+/// Where events are read from: the logs of this PC (by the channel of each query), or a file.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Channel,
+    File(&'a str),
+}
+
+fn read_from(source: Source, queries: &[EventQuery], days: u32) -> EventScan {
     let mut scan = EventScan::default();
     // One render buffer for the whole scan: it grows to the largest event and is reused.
     let mut render_buffer = Vec::new();
@@ -115,6 +134,7 @@ pub fn read_events(queries: &[EventQuery], days: u32) -> EventScan {
         let mut reasons = Vec::new();
         let ids = unique_ids(query.ids);
         read_ids(
+            source,
             query,
             &ids,
             days,
@@ -324,6 +344,7 @@ impl Drop for EvtHandle {
 /// comparisons in one expression. A filter that is invalid in itself still ends with the
 /// Windows error once a single ID is left.
 fn read_ids(
+    source: Source,
     query: &EventQuery,
     ids: &[u32],
     days: u32,
@@ -332,7 +353,7 @@ fn read_ids(
     reasons: &mut Vec<String>,
 ) {
     let xpath = xpath_for(ids, query.level_max, query.filter, days);
-    match open_query(query.channel, &xpath) {
+    match open_query(source, query.channel, &xpath) {
         Ok(results) => {
             if let Err(reason) = fetch_events(&results, query, render_buffer, found) {
                 reasons.push(reason);
@@ -340,25 +361,28 @@ fn read_ids(
         }
         Err(ERROR_EVT_INVALID_QUERY) if ids.len() > 1 => {
             let (first, second) = ids.split_at(ids.len() / 2);
-            read_ids(query, first, days, render_buffer, found, reasons);
-            read_ids(query, second, days, render_buffer, found, reasons);
+            read_ids(source, query, first, days, render_buffer, found, reasons);
+            read_ids(source, query, second, days, render_buffer, found, reasons);
         }
         Err(code) => reasons.push(describe_error(code)),
     }
 }
 
-/// Opens a newest-first query on a channel of the local computer.
-fn open_query(channel: &str, xpath: &str) -> Result<EvtHandle, u32> {
-    let channel = to_wide(channel);
+/// Opens a newest-first query on a channel of the local computer, or on a saved log file.
+fn open_query(source: Source, channel: &str, xpath: &str) -> Result<EvtHandle, u32> {
+    let (path, flags) = match source {
+        Source::Channel => (to_wide(channel), EvtQueryChannelPath),
+        Source::File(file) => (to_wide(file), EvtQueryFilePath),
+    };
     let xpath = to_wide(xpath);
     // SAFETY: both pointers are NUL-terminated UTF-16 strings that outlive the call; a null
     // session handle means the local computer.
     let handle = unsafe {
         EvtQuery(
             0,
-            channel.as_ptr(),
+            path.as_ptr(),
             xpath.as_ptr(),
-            EvtQueryChannelPath | EvtQueryReverseDirection,
+            flags | EvtQueryReverseDirection,
         )
     };
     if handle == 0 {

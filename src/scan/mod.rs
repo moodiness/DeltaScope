@@ -8,6 +8,7 @@ pub mod bits;
 pub mod cfb;
 pub mod credentials;
 pub mod devices;
+pub mod erased;
 pub mod events;
 pub mod exec_traces;
 pub mod executed;

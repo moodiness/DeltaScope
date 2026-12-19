@@ -140,7 +140,14 @@ from a terminal.
   drivers loaded (flagged when unsigned), threads started in another process, the memory of lsass
   read, WMI event filters and consumers, and process tampering (all flagged). Processes created,
   network connections and the other frequent events are noise in comparisons unless flagged. The
-  Security and Sysmon logs can only be read as administrator.
+  Security and Sysmon logs can only be read as administrator. When a log was cleared and a shadow
+  copy of its drive was made before (a restore point, a backup, or the one DeltaScope keeps with a
+  snapshot), the important events the clearing erased are read back from the copy of the log in it
+  (as administrator; the 4 newest shadow copies made before the clearing): each one says which
+  shadow copy it comes from and when the log was cleared ("Read back from"), and the clearing says
+  how many it erased that were found ("Read back"). The events written between the shadow copy and
+  the clearing are lost. Older clearings found in those copies are shown, and read back, the same
+  way.
 - **Timeline**: what happened on a PC day by day, from one snapshot: files created and modified,
   folders created, registry keys changed, programs run, important events, files opened, commands
   typed, devices plugged in and removed, and BITS transfers ("Timeline" in "Browse snapshot",

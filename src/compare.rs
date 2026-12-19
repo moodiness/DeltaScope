@@ -252,6 +252,7 @@ pub fn run(path_a: &str, path_b: &str, p: &ScanProgress, check_signatures: bool)
         let mut left_out = drop_unrecorded(recorded_as(older), &mut sa, &mut sb);
         left_out.extend(crate::scan::executed::drop_unrecorded(recorded_as(older), &mut sa, &mut sb).map(String::from));
         left_out.extend(crate::scan::events::drop_unrecorded(recorded_as(older), &mut sa, &mut sb).map(String::from));
+        left_out.extend(crate::scan::events::drop_read_back(recorded_as(older), &mut sa, &mut sb).map(String::from));
         if recorded_as(older).before(Dev("2.2.0")) && !older.admin && drop_unlisted(&mut sa, &mut sb) {
             left_out.push("services and drivers that Windows hides from standard users".to_string());
         }
@@ -1785,6 +1786,8 @@ pub fn sys_change(it: &SysItem, kind: ChangeKind) -> Change {
         "hidden" => &["Type", "Size", "Created"],
         "opened" => &[crate::scan::recent::LAST_OPENED, crate::scan::recent::OPENED_WITH, crate::scan::recent::SEEN_BY],
         "events" => &[
+            crate::scan::events::READ_BACK_FROM,
+            crate::scan::events::READ_BACK,
             "Program",
             "Command line",
             "Driver",

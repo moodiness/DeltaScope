@@ -10,12 +10,17 @@
 //! accesses grouped by day, account (and share). Frequent events are capped (the newest kept) and
 //! are noise in comparisons unless they deserve a look.
 //!
+//! When a log was cleared, the important events it erased that a shadow copy made before still
+//! holds are read back from it (see `erased`): they say so in "Read back from", and the clearing
+//! says how many in "Read back".
+//!
 //! The Security log and the Sysmon log can be read only by administrators: without them, one item
 //! keyed "<log> (could not be read)" says so, and comparisons leave that log out when only one of
 //! the two snapshots could read it.
 
 use std::collections::BTreeMap;
 
+use super::erased::ReadBack;
 use super::important_events::{read_events, EventQuery, EventRecord};
 use crate::compare::Version;
 use crate::model::{Change, ChangeKind, SysItem, UNREADABLE};
@@ -77,6 +82,13 @@ const QUERIES: &[EventQuery] = &[
 const NEW_EVENTS_SINCE: Version = Version::Release("1.5.0");
 const NEW_EVENTS: &[(&str, &[u32])] =
     &[(SECURITY, &[4688, 4648, 4697, 4702, 4719, 4724, 4738, 4616, 5140, 5145]), (SYSTEM, &[7040]), ("Sysmon", &[])];
+
+/// On an event erased by a clearing of its log: the shadow copy it was read back from.
+pub const READ_BACK_FROM: &str = "Read back from";
+/// On a log-clear event: how many of the important events it erased were read back, and from where.
+pub const READ_BACK: &str = "Read back";
+/// The first release that read erased events back.
+const READ_BACK_SINCE: Version = Version::Release("1.6.0");
 
 /// Services that protect the PC, by service name: disabling one deserves a look.
 const SECURITY_SERVICES: &[&str] = &["WinDefend", "Sense", "wscsvc", "mpssvc", "EventLog", "Sysmon", "Sysmon64", "WdNisSvc", "SecurityHealthService"];
@@ -452,12 +464,20 @@ fn failed_logons(events: &[&EventRecord]) -> Vec<SysItem> {
 /// The important events of the last DAYS days.
 pub fn important_events() -> Vec<SysItem> {
     let scan = read_events(QUERIES, DAYS);
+    let back = super::erased::read_back(&super::erased::clearings(&scan.events), QUERIES, DAYS);
     let mut out: Vec<SysItem> = Vec::new();
     let failures: Vec<&EventRecord> = scan.events.iter().filter(|e| e.channel == SECURITY && e.id == 4625).collect();
     let shares: Vec<&EventRecord> = scan.events.iter().filter(|e| e.channel == SECURITY && matches!(e.id, 5140 | 5145)).collect();
-    out.extend(scan.events.iter().filter(|e| !grouped(e) && keep(e)).map(item));
+    out.extend(scan.events.iter().filter(|e| !grouped(e) && keep(e)).map(|e| {
+        let mut it = item(e);
+        if let Some(note) = read_back_note(e, &back) {
+            it.set(READ_BACK, note);
+        }
+        it
+    }));
     out.extend(failed_logons(&failures));
     out.extend(share_accesses(&shares));
+    out.extend(read_back_items(&back));
     for (channel, why) in &scan.problems {
         if why.contains("not found on this PC") {
             continue;
@@ -471,6 +491,59 @@ pub fn important_events() -> Vec<SysItem> {
         it.set("Reason", why.as_str());
         out.push(it);
     }
+    out
+}
+
+/// On a log-clear event: how many of the important events it erased were read back, from which
+/// shadow copies.
+fn read_back_note(e: &EventRecord, back: &[ReadBack]) -> Option<String> {
+    let log = match (e.channel.as_str(), e.id) {
+        (SECURITY, 1102) => SECURITY,
+        (SYSTEM, 104) => get(e, "Channel"),
+        _ => return None,
+    };
+    let erased: Vec<&ReadBack> = back.iter().filter(|b| b.erased == e.time && b.event.channel == log).collect();
+    let mut shadows: Vec<&str> = erased.iter().map(|b| b.shadow.as_str()).collect();
+    shadows.sort_unstable();
+    shadows.dedup();
+    (!erased.is_empty()).then(|| {
+        format!(
+            "{} of the important events it erased, from the shadow {} of {}",
+            erased.len(),
+            if shadows.len() == 1 { "copy" } else { "copies" },
+            shadows.join(", ")
+        )
+    })
+}
+
+/// The events read back from shadow copies, as the live ones (failed logons and network share
+/// accesses grouped apart from those of the live log), each saying where it comes from.
+fn read_back_items(back: &[ReadBack]) -> Vec<SysItem> {
+    let from = |b: &ReadBack| format!("the shadow copy of {} (the {} log was cleared on {})", b.shadow, log_name(&b.event.channel), crate::win::format_filetime(b.erased));
+    let mut out: Vec<SysItem> = back
+        .iter()
+        .filter(|b| !grouped(&b.event) && keep(&b.event))
+        .map(|b| {
+            let mut it = item(&b.event);
+            it.set(READ_BACK_FROM, from(b));
+            // An older clearing, which the last one erased
+            if let Some(note) = read_back_note(&b.event, back) {
+                it.set(READ_BACK, note);
+            }
+            it
+        })
+        .collect();
+    let in_groups: Vec<&ReadBack> = back.iter().filter(|b| grouped(&b.event)).collect();
+    let mut sources: Vec<String> = in_groups.iter().map(|b| from(b)).collect();
+    sources.sort();
+    sources.dedup();
+    let failures: Vec<&EventRecord> = in_groups.iter().map(|b| &b.event).filter(|e| e.id == 4625).collect();
+    let shares: Vec<&EventRecord> = in_groups.iter().map(|b| &b.event).filter(|e| matches!(e.id, 5140 | 5145)).collect();
+    out.extend(failed_logons(&failures).into_iter().chain(share_accesses(&shares)).map(|mut it| {
+        it.key.push_str(" · read back");
+        it.set(READ_BACK_FROM, sources.join("; "));
+        it
+    }));
     out
 }
 
@@ -515,6 +588,25 @@ pub fn drop_unrecorded(older: Version, sa: &mut Vec<SysItem>, sb: &mut Vec<SysIt
         dropped |= v.len() < n;
     }
     dropped.then_some("the kinds of important events it did not look for (processes created, network shares accessed, Sysmon...)")
+}
+
+/// When the older snapshot was taken by a version of DeltaScope that did not read back the events
+/// a clearing erased, both sides leave them out, and what the clearings say about them, so that
+/// they do not show as added. Returns what the warning calls them, when some were left out.
+pub fn drop_read_back(older: Version, sa: &mut Vec<SysItem>, sb: &mut Vec<SysItem>) -> Option<&'static str> {
+    if !older.before(READ_BACK_SINCE) {
+        return None;
+    }
+    let mut dropped = false;
+    for v in [sa, sb] {
+        let n = v.len();
+        v.retain(|i| i.category != "events" || i.get(READ_BACK_FROM).is_none());
+        dropped |= v.len() < n;
+        for it in v.iter_mut().filter(|i| i.category == "events") {
+            it.props.remove(READ_BACK);
+        }
+    }
+    dropped.then_some("the important events read back from shadow copies after their log was cleared")
 }
 
 /// A service whose program runs a command, a script or a program from a user folder
@@ -869,5 +961,58 @@ mod tests {
         assert_eq!(drop_unread(&mut a, &mut b), vec!["Security".to_string()]);
         assert_eq!(a.len(), 1);
         assert_eq!(b.len(), 1);
+    }
+
+    #[test]
+    fn events_read_back_from_shadow_copies() {
+        let day = 24 * 3600 * 10_000_000u64;
+        let at = |id: u32, record_id: u64, time: u64, data: &[(&str, &str)]| EventRecord { record_id, time, ..event(SECURITY, id, data) };
+        let back = |e: EventRecord, erased: u64, shadow: &str| ReadBack { event: e, erased, shadow: shadow.into() };
+        let now = crate::win::filetime_now();
+        let (t0, t1, t2) = (now - 3 * day, now - 2 * day, now - day);
+        let failure = [("TargetUserName", "bob"), ("TargetDomainName", "PC"), ("IpAddress", "10.0.0.9")];
+        // The log was cleared at t1 and t2; shadow copies were made before each
+        let backs = vec![
+            back(at(4720, 7, t1 + 5, &[("TargetUserName", "evil")]), t2, "2026-12-20 00:15:52"),
+            back(at(1102, 1, t1, &[]), t2, "2026-12-20 00:15:52"),
+            back(at(4625, 3, t0 + 1, &failure), t1, "2026-12-19 22:43:05"),
+            back(at(4625, 4, t0 + 2, &failure), t1, "2026-12-19 22:43:05"),
+            back(at(4720, 2, t0, &[("TargetUserName", "eve")]), t1, "2026-12-19 22:43:05"),
+        ];
+        // The live clearing at t2 tells what it erased, and so does the one at t1, read back
+        let live = at(1102, 1, t2, &[]);
+        assert_eq!(read_back_note(&live, &backs).as_deref(), Some("2 of the important events it erased, from the shadow copy of 2026-12-20 00:15:52"));
+        assert!(read_back_note(&at(1102, 1, t2 + 1, &[]), &backs).is_none());
+        assert!(read_back_note(&EventRecord { time: t2, ..event(SYSTEM, 104, &[("Channel", "System")]) }, &backs).is_none());
+        let items = read_back_items(&backs);
+        assert_eq!(items.len(), 4, "{:?}", items.iter().map(|i| &i.key).collect::<Vec<_>>());
+        let clear = items.iter().find(|i| i.get("Event ID") == Some("1102")).unwrap();
+        assert_eq!(clear.get(READ_BACK), Some("3 of the important events it erased, from the shadow copy of 2026-12-19 22:43:05"));
+        let eve = items.iter().find(|i| i.get("Account").is_some_and(|a| a.contains("eve"))).unwrap();
+        let from = eve.get(READ_BACK_FROM).unwrap();
+        assert!(from.starts_with("the shadow copy of 2026-12-19 22:43:05 (the Security log was cleared on "), "{}", from);
+        assert!(from.ends_with(&format!("{})", crate::win::format_filetime(t1))), "{}", from);
+        assert!(reason(eve).is_some());
+        // Failed logons grouped apart from those of the live log
+        let failures = items.iter().find(|i| i.get("Failed logons").is_some()).unwrap();
+        assert!(failures.key.ends_with(" · read back"), "{}", failures.key);
+        assert_eq!(failures.get("Failed logons"), Some("2"));
+        assert!(failures.get(READ_BACK_FROM).is_some_and(|f| f.starts_with("the shadow copy of 2026-12-19 22:43:05")));
+    }
+
+    #[test]
+    fn read_back_events_are_left_out_against_older_versions() {
+        let mut read_back = SysItem::new("events", "2026-12-19 20:00:00 · Account created: eve (Security #2)");
+        read_back.set(READ_BACK_FROM, "the shadow copy of 2026-12-19 22:43:05 (the Security log was cleared on 2026-12-19 23:45:04)");
+        let mut cleared = SysItem::new("events", "2026-12-19 23:45:04 · Event log cleared: Security (Security #1)");
+        cleared.set(READ_BACK, "1 of the important events it erased, from the shadow copy of 2026-12-19 22:43:05");
+        let (a, b) = (vec![cleared.clone()], vec![read_back, cleared]);
+        let (mut a2, mut b2) = (a.clone(), b.clone());
+        assert!(drop_read_back(Version::Release("1.6.0"), &mut a2, &mut b2).is_none());
+        assert_eq!((a2.len(), b2.len()), (1, 2));
+        let (mut a, mut b) = (a, b);
+        assert!(drop_read_back(Version::Release("1.5.0"), &mut a, &mut b).is_some());
+        assert_eq!(b.len(), 1);
+        assert!(a[0].get(READ_BACK).is_none() && b[0].get(READ_BACK).is_none());
     }
 }

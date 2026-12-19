@@ -182,6 +182,12 @@ fn channel_config(name: &str) -> Result<ChannelConfig, u32> {
     })
 }
 
+/// The file a log is kept in, environment variables expanded ("C:\Windows\System32\winevt\Logs\
+/// Security.evtx"); None when its configuration cannot be read.
+pub fn log_file(channel: &str) -> Option<String> {
+    channel_config(channel).ok()?.file.filter(|f| !f.trim().is_empty()).map(|f| win::expand_env(f.trim()))
+}
+
 fn channel_property(h: &EvtHandle, id: i32) -> Option<EvtValue> {
     // u64 elements: the buffer is aligned for EVT_VARIANT
     let mut buf: Vec<u64> = vec![0; 64];
