@@ -14,6 +14,7 @@ use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::UI::Shell::SHLoadIndirectString;
 
+use crate::compare::Version;
 use crate::model::{is_under, path_combine, path_extension, path_file_name, SysItem, SEP};
 use crate::win::{expand_env, from_wide, utf16_bytes, utf16_multi, wide, windows_dir, RegKey, REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ};
 
@@ -464,8 +465,8 @@ pub fn undo_action(it: &SysItem) -> Option<UndoAction> {
 /// Leaves the entries of these locations out of both lists when the older snapshot was taken
 /// by a version of DeltaScope that did not record them, so that they do not show as added.
 /// Returns what the warning calls them, when some were left out.
-pub fn drop_new_locations(older: &str, sa: &mut Vec<SysItem>, sb: &mut Vec<SysItem>) -> Option<&'static str> {
-    if !version_lt(older, SINCE) {
+pub fn drop_new_locations(older: Version, sa: &mut Vec<SysItem>, sb: &mut Vec<SysItem>) -> Option<&'static str> {
+    if !older.before(Version::Dev(SINCE)) {
         return None;
     }
     let mut dropped = false;
@@ -475,12 +476,6 @@ pub fn drop_new_locations(older: &str, sa: &mut Vec<SysItem>, sb: &mut Vec<SysIt
         dropped |= v.len() < n;
     }
     dropped.then_some(LEFT_OUT)
-}
-
-/// "2.2.0" < "2.3.0" (numbers compared one by one).
-fn version_lt(a: &str, b: &str) -> bool {
-    let parse = |v: &str| v.split('.').map(|x| x.trim().parse::<u32>().unwrap_or(0)).collect::<Vec<u32>>();
-    parse(a) < parse(b)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1696,21 +1691,21 @@ mod tests {
 
         let (mut a, mut b) = (snapshot_22.clone(), snapshot_23.clone());
         assert!(!crate::compare::diff_system(&a, &b).is_empty());
-        assert_eq!(drop_new_locations("2.2.0", &mut a, &mut b), Some(LEFT_OUT));
+        assert_eq!(drop_new_locations(Version::Dev("2.2.0"), &mut a, &mut b), Some(LEFT_OUT));
         assert!(crate::compare::diff_system(&a, &b).is_empty());
         assert_eq!(b, vec![run.clone(), service.clone()], "only the new kinds of autostart entries are left out");
 
-        // Both recorded them: compared
-        for v in ["2.3.0", "2.3.1", "2.10.0", "3.0"] {
+        // Both recorded them (releases came after the development versions): compared
+        for v in [Version::Dev("2.3.0"), Version::Dev("2.3.1"), Version::Dev("2.10.0"), Version::Release("1.0.0")] {
             let (mut a, mut b) = (snapshot_23.clone(), snapshot_23.clone());
             b.retain(|i| i.key != new.key);
-            assert_eq!(drop_new_locations(v, &mut a, &mut b), None, "{}", v);
-            assert_eq!(crate::compare::diff_system(&a, &b).len(), 1, "{}", v);
+            assert_eq!(drop_new_locations(v, &mut a, &mut b), None, "{:?}", v);
+            assert_eq!(crate::compare::diff_system(&a, &b).len(), 1, "{:?}", v);
         }
         // Nothing to leave out: no warning
         let (mut a, mut b) = (snapshot_22.clone(), snapshot_22.clone());
-        assert_eq!(drop_new_locations("2.1.0", &mut a, &mut b), None);
-        assert_eq!(drop_new_locations("", &mut a, &mut vec![new]), Some(LEFT_OUT));
+        assert_eq!(drop_new_locations(Version::Dev("2.1.0"), &mut a, &mut b), None);
+        assert_eq!(drop_new_locations(Version::Dev(""), &mut a, &mut vec![new]), Some(LEFT_OUT));
     }
 
     #[test]

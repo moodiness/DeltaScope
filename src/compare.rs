@@ -21,6 +21,8 @@ use crate::signature::{self, SigInfo};
 use crate::snapshot::SnapshotReader;
 use crate::text;
 
+use self::Version::{Dev, Release};
+
 /// Executables whose signature is checked, at most.
 const MAX_SIGNATURE_CHECKS: usize = 3000;
 /// Executables that also get version information, SHA-256 and download origin, at most.
@@ -214,9 +216,9 @@ pub fn run(path_a: &str, path_b: &str, p: &ScanProgress, check_signatures: bool)
                 ));
             }
         }
-        let older = if version_lt(recorded_as(&res.a), recorded_as(&res.b)) { &res.a } else { &res.b };
+        let older = if recorded_as(&res.a).before(recorded_as(&res.b)) { &res.a } else { &res.b };
         let mut left_out = drop_unrecorded(recorded_as(older), &mut sa, &mut sb);
-        if version_lt(recorded_as(older), "2.2.0") && !older.admin && drop_unlisted(&mut sa, &mut sb) {
+        if recorded_as(older).before(Dev("2.2.0")) && !older.admin && drop_unlisted(&mut sa, &mut sb) {
             left_out.push("services and drivers that Windows hides from standard users".to_string());
         }
         if !left_out.is_empty() {
@@ -1113,12 +1115,12 @@ pub fn diff_system(sa: &[SysItem], sb: &[SysItem]) -> Vec<Change> {
 /// What the warnings call the marks of what Windows hides from some accounts.
 const HIDDEN_ITEMS: &str = "which items Windows hides from standard users";
 
-/// What DeltaScope records since a given development version (see `recorded_as`), which an older
-/// snapshot lacks: (version, category, properties (none: the whole category), what the warning
-/// calls it ("": the details of the category, or the category)).
-const RECORDED_SINCE: &[(&str, &str, &[&str], &str)] = &[
+/// What DeltaScope records since a given version, which an older snapshot lacks: (version,
+/// category, properties (none: the whole category), what the warning calls it ("": the details of
+/// the category, or the category)).
+const RECORDED_SINCE: &[(Version, &str, &[&str], &str)] = &[
     (
-        "2.1.0",
+        Dev("2.1.0"),
         "services",
         &[
             "Type",
@@ -1138,41 +1140,63 @@ const RECORDED_SINCE: &[(&str, &str, &[&str], &str)] = &[
         ],
         "",
     ),
-    ("2.1.0", "drivers", &["Type", "Error control", "Group", "Depends on"], ""),
-    ("2.1.0", "policies", &[], ""),
-    ("2.1.0", "secpolicy", &[], ""),
-    ("2.2.0", "services", &[VISIBLE_UNELEVATED, HIDDEN_FROM_ADMINS], HIDDEN_ITEMS),
-    ("2.4.0", "executed", &[], ""),
-    ("2.4.0", "events", &[], ""),
-    ("2.5.0", "bits", &[], ""),
-    ("2.5.0", "devices", &[], ""),
-    ("2.5.0", "hidden", &[], ""),
-    ("2.5.0", "commands", &[], ""),
-    ("2.5.0", "opened", &[], ""),
-    ("2.2.0", "drivers", &[VISIBLE_UNELEVATED, HIDDEN_FROM_ADMINS], HIDDEN_ITEMS),
-    ("2.2.0", "tasks", &[VISIBLE_UNELEVATED], HIDDEN_ITEMS),
-    ("2.2.0", "secpolicy", &["User accounts"], ""),
-    ("2.3.0", "eventlogs", &[], ""),
-    ("2.3.0", "shadows", &[], ""),
-    ("2.3.0", "extensions", &[], ""),
-    ("2.3.0", "updates", &[], "Windows updates"),
-    ("2.3.0", "protection", &[], ""),
-    ("2.3.0", "network", &[], ""),
+    (Dev("2.1.0"), "drivers", &["Type", "Error control", "Group", "Depends on"], ""),
+    (Dev("2.1.0"), "policies", &[], ""),
+    (Dev("2.1.0"), "secpolicy", &[], ""),
+    (Dev("2.2.0"), "services", &[VISIBLE_UNELEVATED, HIDDEN_FROM_ADMINS], HIDDEN_ITEMS),
+    (Dev("2.4.0"), "executed", &[], ""),
+    (Dev("2.4.0"), "events", &[], ""),
+    (Dev("2.5.0"), "bits", &[], ""),
+    (Dev("2.5.0"), "devices", &[], ""),
+    (Dev("2.5.0"), "hidden", &[], ""),
+    (Dev("2.5.0"), "commands", &[], ""),
+    (Dev("2.5.0"), "opened", &[], ""),
+    (Dev("2.2.0"), "drivers", &[VISIBLE_UNELEVATED, HIDDEN_FROM_ADMINS], HIDDEN_ITEMS),
+    (Dev("2.2.0"), "tasks", &[VISIBLE_UNELEVATED], HIDDEN_ITEMS),
+    (Dev("2.2.0"), "secpolicy", &["User accounts"], ""),
+    (Dev("2.3.0"), "eventlogs", &[], ""),
+    (Dev("2.3.0"), "shadows", &[], ""),
+    (Dev("2.3.0"), "extensions", &[], ""),
+    (Dev("2.3.0"), "updates", &[], "Windows updates"),
+    (Dev("2.3.0"), "protection", &[], ""),
+    (Dev("2.3.0"), "network", &[], ""),
+    (Release("1.5.0"), "wsl", &[], ""),
+    (Release("1.5.0"), "credentials", &[], ""),
+    (Release("1.5.0"), "filters", &[], ""),
+    (Release("1.5.0"), "memory", &[], ""),
+    (Release("1.5.0"), "trust", &[], ""),
+    (Release("1.5.0"), "srum", &[], ""),
+    (Release("1.5.0"), "shellbags", &[], ""),
 ];
 
-/// The last development version: 1.0.0, where the numbers restarted, records what it did.
-const LAST_PRE_RELEASE: &str = "2.5.0";
+/// A version of DeltaScope, in the order they came out: the development versions (2.0 to 2.5)
+/// came before 1.0.0, where the numbers restarted.
+#[derive(Clone, Copy, Debug)]
+pub enum Version<'a> {
+    Dev(&'a str),
+    Release(&'a str),
+}
 
-/// The version of DeltaScope that took a snapshot, as RECORDED_SINCE counts: a development
-/// version (2.0 to 2.5) by its own number, 1.0.0 and later as the last development version.
-fn recorded_as(h: &SnapshotHeader) -> &str {
-    if h.pre_release { &h.app_version } else { LAST_PRE_RELEASE }
+impl Version<'_> {
+    /// Whether this version came out before `other`.
+    pub fn before(self, other: Version) -> bool {
+        match (self, other) {
+            (Dev(a), Dev(b)) | (Release(a), Release(b)) => version_lt(a, b),
+            (Dev(_), Release(_)) => true,
+            (Release(_), Dev(_)) => false,
+        }
+    }
+}
+
+/// The version of DeltaScope that took a snapshot.
+pub fn recorded_as(h: &SnapshotHeader) -> Version<'_> {
+    if h.pre_release { Dev(&h.app_version) } else { Release(&h.app_version) }
 }
 
 /// Whether the version of DeltaScope that took a snapshot recorded a category of system items at all.
 pub fn recorded_by(h: &SnapshotHeader, category: &str) -> bool {
     let v = recorded_as(h);
-    !RECORDED_SINCE.iter().any(|(since, cat, props, _)| *cat == category && props.is_empty() && version_lt(v, since))
+    !RECORDED_SINCE.iter().any(|(since, cat, props, _)| *cat == category && props.is_empty() && v.before(*since))
 }
 
 /// "2.0.0" < "2.1.0" (numbers compared one by one).
@@ -1183,10 +1207,10 @@ fn version_lt(a: &str, b: &str) -> bool {
 
 /// Leaves out of both sides what the version of DeltaScope that took the older snapshot did not
 /// record, so that it does not show as added. Returns what was left out, for the warning.
-fn drop_unrecorded(older: &str, sa: &mut Vec<SysItem>, sb: &mut Vec<SysItem>) -> Vec<String> {
+fn drop_unrecorded(older: Version, sa: &mut Vec<SysItem>, sb: &mut Vec<SysItem>) -> Vec<String> {
     let mut left_out: Vec<String> = Vec::new();
     for (since, cat, props, label) in RECORDED_SINCE {
-        if !version_lt(older, since) {
+        if !older.before(*since) {
             continue;
         }
         let mut dropped = false;
@@ -2226,11 +2250,11 @@ mod tests {
             it
         }];
         let mut new = vec![service("a.dll", "D:"), SysItem::new("secpolicy", "Password policy")];
-        let left = drop_unrecorded("2.0.0", &mut old, &mut new);
+        let left = drop_unrecorded(Dev("2.0.0"), &mut old, &mut new);
         assert!(left.contains(&"details of services".to_string()) && left.contains(&"security policy".to_string()));
         assert!(diff_system(&old, &new).is_empty());
         let mut new2 = vec![service("a.dll", "D:")];
-        assert!(drop_unrecorded("2.1.0", &mut old, &mut new2).is_empty());
+        assert!(drop_unrecorded(Dev("2.1.0"), &mut old, &mut new2).is_empty());
         assert_eq!(new2[0].props.len(), 3);
 
         // User rights read on one side only (one snapshot taken as administrator)
@@ -2256,11 +2280,16 @@ mod tests {
         assert!(r.changes.iter().any(|c| c.category == "policies"), "{:?}", r.warnings);
         assert!(!r.warnings.iter().any(|w| w.contains("older version")), "{:?}", r.warnings);
 
-        let release = SnapshotHeader { app_version: "1.0.0".into(), ..Default::default() };
-        assert!(RECORDED_SINCE.iter().all(|(_, cat, _, _)| recorded_by(&release, cat)));
+        // Release 1.0.0 records what the last development version did
+        let release = |v: &str| SnapshotHeader { app_version: v.into(), ..Default::default() };
+        assert!(RECORDED_SINCE.iter().filter(|e| matches!(e.0, Dev(_))).all(|(_, cat, _, _)| recorded_by(&release("1.0.0"), cat)));
         let dev = |v: &str| SnapshotHeader { app_version: v.into(), pre_release: true, ..Default::default() };
         assert!(!recorded_by(&dev("2.0.0"), "policies") && recorded_by(&dev("2.1.0"), "policies"));
         assert!(!recorded_by(&dev("2.4.0"), "bits") && recorded_by(&dev("2.5.0"), "bits"));
+        // Releases come after every development version, and in their own order
+        assert!(Dev("2.5.0").before(Release("1.0.0")) && !Release("1.0.0").before(Dev("2.5.0")));
+        assert!(Release("1.4.0").before(Release("1.5.0")) && Release("1.9.0").before(Release("1.10.0")));
+        assert!(!recorded_by(&release("1.4.0"), "srum") && recorded_by(&release("1.5.0"), "srum") && !recorded_by(&dev("2.5.0"), "srum"));
     }
 
     /// Writes a snapshot of system items only, for the tests that compare whole snapshots.
@@ -2395,10 +2424,10 @@ mod tests {
         assert!(!drop_unlisted(&mut old, &mut new));
         // nor recorded the marks
         let (mut old, mut new) = (vec![task(r"\Hidden", false)], vec![task(r"\Hidden", true)]);
-        assert_eq!(drop_unrecorded("2.1.0", &mut old, &mut new), vec![HIDDEN_ITEMS.to_string()]);
+        assert_eq!(drop_unrecorded(Dev("2.1.0"), &mut old, &mut new), vec![HIDDEN_ITEMS.to_string()]);
         assert!(diff_system(&old, &new).is_empty());
         let (mut old, mut new) = (vec![task(r"\T", false)], vec![task(r"\T", false)]);
-        assert!(drop_unrecorded("2.1.0", &mut old, &mut new).is_empty());
+        assert!(drop_unrecorded(Dev("2.1.0"), &mut old, &mut new).is_empty());
         // nor the user accounts that hold a user right directly
         let right = |users: &str| {
             let mut it = SysItem::new("secpolicy", "User right: Replace a process level token");
@@ -2407,7 +2436,7 @@ mod tests {
             it
         };
         let (mut old, mut new) = (vec![right("")], vec![right("Guest")]);
-        assert_eq!(drop_unrecorded("2.1.0", &mut old, &mut new), vec!["details of security policy".to_string()]);
+        assert_eq!(drop_unrecorded(Dev("2.1.0"), &mut old, &mut new), vec!["details of security policy".to_string()]);
         assert!(diff_system(&old, &new).is_empty());
         assert_eq!(diff_system(&[right("")], &[right("Guest")]).len(), 1);
     }
