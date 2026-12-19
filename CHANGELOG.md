@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.6.0](https://github.com/moodiness/DeltaScope/compare/v1.5.0...v1.6.0) (2026-12-19)
+
+
+### Features
+
+* **events:** read back the events a log clearing erased from older shadow copies ([5f9a97d](https://github.com/moodiness/DeltaScope/commit/5f9a97decabce797a4ae7778e7889dd932459d21))
+
+
+### Bug Fixes
+
+* **events:** compare the dates of shadow copies in local time ([0ee7511](https://github.com/moodiness/DeltaScope/commit/0ee75119f5886bcb37c6b0bc7b3f9c77ef190a39))
+
 ## [1.5.0](https://github.com/moodiness/DeltaScope/compare/v1.4.0...v1.5.0) (2026-12-19)
 
 
