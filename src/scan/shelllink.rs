@@ -1,4 +1,5 @@
-//! Windows shortcuts (.lnk), as laid out in MS-SHLLINK.
+//! Windows shortcuts (.lnk), as laid out in MS-SHLLINK, and the shell items they and the
+//! ShellBags are made of.
 
 /// What a shortcut records about its target.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -176,6 +177,110 @@ fn id_list_path(list: &[u8]) -> String {
     path
 }
 
+/// What one shell item names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShellItem {
+    /// A folder of the shell known by its GUID ("{20D04FE0-3AEA-1069-A2D8-08002B30309D}", This
+    /// PC), at the root or under This PC.
+    Guid(String),
+    /// A drive: "C:\".
+    Volume(String),
+    /// A file or folder name.
+    Entry(String),
+    /// A network location: "\\server", "\\server\share", or the name of a workgroup or network.
+    Network(String),
+    /// Something else that gives its name: a phone, a camera, a folder on such a device...
+    Named(String),
+    /// An item that could not be read, with its class byte.
+    Unknown(u8),
+}
+
+/// The shell items of an ID list (each starts with its u16 size, the list ends with a zero size).
+pub fn split_id_list(list: &[u8]) -> Vec<&[u8]> {
+    let mut v = Vec::new();
+    let mut pos = 0;
+    while let Some(size) = u16_at(list, pos).map(usize::from).filter(|&size| size > 2) {
+        match take(list, &mut pos, size) {
+            Some(item) => v.push(item),
+            None => break,
+        }
+    }
+    v
+}
+
+/// Decodes one shell item (with its u16 size first).
+pub fn shell_item(item: &[u8]) -> ShellItem {
+    let Some(&class) = item.get(2) else {
+        return ShellItem::Unknown(0);
+    };
+    match class {
+        0x1F => guid_at(item, 4).map(ShellItem::Guid).unwrap_or(ShellItem::Unknown(class)),
+        // Folders of This PC (Downloads, Documents...), or a device that gives its name
+        0x2E => match (item.len() <= 0x16, guid_at(item, 4), readable_name(item)) {
+            (true, Some(g), _) | (false, Some(g), None) => ShellItem::Guid(g),
+            (false, _, Some(n)) => ShellItem::Named(n),
+            _ => ShellItem::Unknown(class),
+        },
+        c if c & 0x70 == 0x20 => volume_name(item)
+            .map(ShellItem::Volume)
+            .or_else(|| readable_name(item).map(ShellItem::Named))
+            .unwrap_or(ShellItem::Unknown(class)),
+        c if c & 0x70 == 0x30 => file_entry_name(item).map(ShellItem::Entry).unwrap_or(ShellItem::Unknown(class)),
+        c if c & 0x70 == 0x40 => {
+            let name = item.get(5..).map(ansi_z).unwrap_or_default();
+            if name.is_empty() {
+                ShellItem::Unknown(class)
+            } else {
+                ShellItem::Network(name)
+            }
+        }
+        // A file entry wrapped by the folder of a user's files ("CFSF" delegate items)
+        0x74 if item.get(6..10) == Some(b"CFSF") => {
+            let inner = item.get(0x0A..).unwrap_or(&[]);
+            let inner = inner.get(..usize::from(u16_at(inner, 0).unwrap_or(0))).unwrap_or(inner);
+            long_name(item)
+                .filter(|n| !n.is_empty())
+                .or_else(|| file_entry_name(inner))
+                .map(ShellItem::Entry)
+                .unwrap_or(ShellItem::Unknown(class))
+        }
+        _ => readable_name(item).map(ShellItem::Named).unwrap_or(ShellItem::Unknown(class)),
+    }
+}
+
+/// "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}" from the 16 bytes of a GUID at `offset`.
+fn guid_at(data: &[u8], offset: usize) -> Option<String> {
+    let b: [u8; 16] = bytes_at(data, offset)?;
+    Some(format!(
+        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        u16::from_le_bytes([b[4], b[5]]),
+        u16::from_le_bytes([b[6], b[7]]),
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    ))
+}
+
+/// The first name an item of an unknown layout holds: a NUL-terminated UTF-16 text of at least
+/// two characters, letters, digits, spaces and common punctuation only (device items hold their
+/// name, and IDs such as "SID-{10001,,...}" that are skipped).
+fn readable_name(item: &[u8]) -> Option<String> {
+    let body = item.get(4..)?;
+    for start in [0usize, 1] {
+        let units: Vec<u16> = body.get(start..)?.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
+        for run in units.split(|&u| u == 0) {
+            if run.len() < 2 || run.len() > 260 {
+                continue;
+            }
+            let Ok(s) = String::from_utf16(run) else { continue };
+            let plain = s.chars().all(|c| c.is_alphanumeric() || " -_.,()&'+!".contains(c));
+            if plain && s.chars().filter(|c| c.is_alphabetic()).count() >= 2 && !s.starts_with("SID-") {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
 /// "X:\" from a volume shell item named after a drive.
 fn volume_name(item: &[u8]) -> Option<String> {
     match item.get(3..5)? {
@@ -224,7 +329,7 @@ fn long_name(item: &[u8]) -> Option<String> {
 }
 
 /// `head` and `tail` joined by a single backslash.
-fn join(head: &str, tail: &str) -> String {
+pub(crate) fn join(head: &str, tail: &str) -> String {
     if head.is_empty() || tail.is_empty() {
         return format!("{head}{tail}");
     }
@@ -428,7 +533,7 @@ pub(super) mod tests {
 
     /// A file entry shell item of `class` with a short name and, when given, a version 9
     /// 0xBEEF0004 block holding the long name.
-    fn file_entry(class: u8, short: &str, long: Option<&str>) -> Vec<u8> {
+    pub(crate) fn file_entry(class: u8, short: &str, long: Option<&str>) -> Vec<u8> {
         let mut item = vec![0, 0, class, 0];
         item.extend([0u8; 10]); // size, modification time, attributes
         item.extend(ansi_nul(short.as_bytes()));

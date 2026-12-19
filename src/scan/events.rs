@@ -1,16 +1,23 @@
 //! The important entries of the Windows event logs over the last 30 days: services installed,
-//! scheduled tasks created, what Microsoft Defender found and protections turned off, logs
-//! cleared, accounts created or added to powerful groups, Remote Desktop logons, bursts of failed
-//! logons, and the PowerShell script blocks Windows flags. One system item per event ("events"),
-//! failed logons grouped by day and account.
+//! scheduled tasks created or changed, what Microsoft Defender found and protections turned off,
+//! logs cleared, accounts created, changed, given a new password or added to powerful groups,
+//! Remote Desktop logons, logons with explicit credentials, bursts of failed logons, processes
+//! created (when Windows audits them), the audit policy and the system time changed, network
+//! shares accessed, services whose start type changed, the PowerShell script blocks Windows flags,
+//! and, when Sysmon is installed, what it saw: processes created, network connections, drivers
+//! loaded, threads started in other processes, the memory of lsass read, WMI subscriptions and
+//! process tampering. One system item per event ("events"); failed logons and network share
+//! accesses grouped by day, account (and share). Frequent events are capped (the newest kept) and
+//! are noise in comparisons unless they deserve a look.
 //!
-//! The Security log can be read only by administrators: without them, one item keyed
-//! "<log> (could not be read)" says so, and comparisons leave that log out when only one of the
-//! two snapshots could read it.
+//! The Security log and the Sysmon log can be read only by administrators: without them, one item
+//! keyed "<log> (could not be read)" says so, and comparisons leave that log out when only one of
+//! the two snapshots could read it.
 
 use std::collections::BTreeMap;
 
 use super::important_events::{read_events, EventQuery, EventRecord};
+use crate::compare::Version;
 use crate::model::{Change, ChangeKind, SysItem, UNREADABLE};
 use crate::rules;
 
@@ -22,16 +29,68 @@ const SECURITY: &str = "Security";
 const DEFENDER: &str = "Microsoft-Windows-Windows Defender/Operational";
 const TASKS: &str = "Microsoft-Windows-TaskScheduler/Operational";
 const POWERSHELL: &str = "Microsoft-Windows-PowerShell/Operational";
+const SYSMON: &str = "Microsoft-Windows-Sysmon/Operational";
+
+/// Processes created kept at most, the newest (there can be thousands a day).
+const MAX_PROCESSES: usize = 300;
+/// Logons with explicit credentials kept at most.
+const MAX_EXPLICIT_LOGONS: usize = 200;
+/// Network share accesses read at most, before they are grouped.
+const MAX_SHARE_ACCESSES: usize = 2000;
+const MAX_SHARE_FILE_ACCESSES: usize = 5000;
+/// Sysmon: processes created and network connections kept at most, and the other kinds.
+const MAX_SYSMON_FREQUENT: usize = 300;
+const MAX_SYSMON: usize = 200;
+const MAX_SYSMON_WMI: usize = 100;
 
 const QUERIES: &[EventQuery] = &[
     EventQuery { channel: SYSTEM, ids: &[7045, 104], filter: "", level_max: 0, max: 300 },
+    EventQuery { channel: SYSTEM, ids: &[7040], filter: "", level_max: 0, max: 300 },
     EventQuery { channel: SECURITY, ids: &[1102, 4698, 4720, 4728, 4732, 4756], filter: "", level_max: 0, max: 300 },
+    EventQuery { channel: SECURITY, ids: &[4697, 4702, 4719, 4724, 4738, 4616], filter: "", level_max: 0, max: 300 },
     EventQuery { channel: SECURITY, ids: &[4624], filter: "EventData[Data[@Name='LogonType']='10']", level_max: 0, max: 100 },
     EventQuery { channel: SECURITY, ids: &[4625], filter: "", level_max: 0, max: 5000 },
+    EventQuery { channel: SECURITY, ids: &[4688], filter: "", level_max: 0, max: MAX_PROCESSES },
+    EventQuery { channel: SECURITY, ids: &[4648], filter: "", level_max: 0, max: MAX_EXPLICIT_LOGONS },
+    EventQuery { channel: SECURITY, ids: &[5140], filter: "", level_max: 0, max: MAX_SHARE_ACCESSES },
+    EventQuery { channel: SECURITY, ids: &[5145], filter: "", level_max: 0, max: MAX_SHARE_FILE_ACCESSES },
     EventQuery { channel: DEFENDER, ids: &[1116, 1117, 5001, 5007, 5010, 5012], filter: "", level_max: 0, max: 300 },
     EventQuery { channel: TASKS, ids: &[106], filter: "", level_max: 0, max: 200 },
     EventQuery { channel: POWERSHELL, ids: &[4104], filter: "", level_max: 3, max: 50 },
+    EventQuery { channel: SYSMON, ids: &[1], filter: "", level_max: 0, max: MAX_SYSMON_FREQUENT },
+    EventQuery { channel: SYSMON, ids: &[3], filter: "", level_max: 0, max: MAX_SYSMON_FREQUENT },
+    EventQuery { channel: SYSMON, ids: &[6], filter: "", level_max: 0, max: MAX_SYSMON },
+    EventQuery { channel: SYSMON, ids: &[8], filter: "", level_max: 0, max: MAX_SYSMON },
+    EventQuery {
+        channel: SYSMON,
+        ids: &[10],
+        filter: r"EventData[Data[@Name='TargetImage']='C:\Windows\system32\lsass.exe' or Data[@Name='TargetImage']='C:\Windows\System32\lsass.exe' or Data[@Name='TargetImage']='C:\WINDOWS\system32\lsass.exe']",
+        level_max: 0,
+        max: MAX_SYSMON,
+    },
+    EventQuery { channel: SYSMON, ids: &[19, 20, 21], filter: "", level_max: 0, max: MAX_SYSMON_WMI },
+    EventQuery { channel: SYSMON, ids: &[25], filter: "", level_max: 0, max: MAX_SYSMON },
 ];
+
+/// The first release that read the events added since 1.4.0, and the kinds it added: (short log
+/// name, ids; empty = the whole log).
+const NEW_EVENTS_SINCE: Version = Version::Release("1.5.0");
+const NEW_EVENTS: &[(&str, &[u32])] =
+    &[(SECURITY, &[4688, 4648, 4697, 4702, 4719, 4724, 4738, 4616, 5140, 5145]), (SYSTEM, &[7040]), ("Sysmon", &[])];
+
+/// Services that protect the PC, by service name: disabling one deserves a look.
+const SECURITY_SERVICES: &[&str] = &["WinDefend", "Sense", "wscsvc", "mpssvc", "EventLog", "Sysmon", "Sysmon64", "WdNisSvc", "SecurityHealthService"];
+/// "Disabled" as the Service Control Manager writes it in event 7040, in the languages of Windows
+/// it is most often installed in (the event gives it in the language of the PC).
+const DISABLED_WORDS: &[&str] = &[
+    "disabled", "désactivé", "deaktiviert", "deshabilitado", "disabilitato", "desabilitado", "desativado", "uitgeschakeld",
+    "wyłączony", "отключена", "inaktiverad", "deaktiveret", "deaktivert", "poistettu käytöstä", "zakázáno", "devre dışı", "無効",
+    "禁用", "已停用", "사용 안 함",
+];
+/// Programs that keep the clock on time (the Windows Time service runs in svchost.exe), and the
+/// smallest change of the system time worth a look, in seconds.
+const TIME_KEEPERS: &[&str] = &["svchost.exe", "vmtoolsd.exe", "vboxservice.exe", "vmicsvc.exe"];
+const BIG_TIME_CHANGE: i64 = 300;
 
 /// Failed logons of one account on one day from this many on deserve a look.
 const MANY_FAILURES: u64 = 10;
@@ -65,6 +124,25 @@ fn label(channel: &str, id: u32) -> &'static str {
         (SECURITY, 4624) => "Remote Desktop logon",
         (SECURITY, 4625) => "Failed logons",
         (POWERSHELL, 4104) => "PowerShell script block flagged by Windows",
+        (SECURITY, 4688) | (SYSMON, 1) => "Process created",
+        (SECURITY, 4648) => "Logon with explicit credentials",
+        (SECURITY, 4697) => "Service installed",
+        (SECURITY, 4702) => "Scheduled task updated",
+        (SECURITY, 4719) => "Audit policy changed",
+        (SECURITY, 4724) => "Password reset by another account",
+        (SECURITY, 4738) => "User account changed",
+        (SECURITY, 4616) => "System time changed",
+        (SECURITY, 5140) => "Network share accessed",
+        (SECURITY, 5145) => "File of a network share accessed",
+        (SYSTEM, 7040) => "Service start type changed",
+        (SYSMON, 3) => "Network connection",
+        (SYSMON, 6) => "Driver loaded",
+        (SYSMON, 8) => "Thread started in another process",
+        (SYSMON, 10) => "Memory of lsass opened",
+        (SYSMON, 19) => "WMI event filter",
+        (SYSMON, 20) => "WMI event consumer",
+        (SYSMON, 21) => "WMI filter bound to a consumer",
+        (SYSMON, 25) => "Process tampering",
         _ => "Event",
     }
 }
@@ -95,6 +173,35 @@ fn fields(channel: &str, id: u32) -> &'static [(&'static str, &'static str)] {
         (SECURITY, 4728 | 4732 | 4756) => &[("MemberName", "Member"), ("MemberSid", "Member SID"), ("TargetUserName", "Group"), ("TargetSid", "Group SID")],
         (SECURITY, 4624) => &[("TargetUserName", "Account"), ("IpAddress", "From"), ("WorkstationName", "Computer")],
         (POWERSHELL, 4104) => &[("ScriptBlockText", "Script"), ("Path", "File")],
+        (SECURITY, 4688) => &[("NewProcessName", "Program"), ("CommandLine", "Command line"), ("ParentProcessName", "Parent")],
+        (SECURITY, 4648) => &[("TargetServerName", "Server"), ("ProcessName", "Program"), ("IpAddress", "From")],
+        (SECURITY, 4697) => &[
+            ("ServiceName", "Service"),
+            ("ServiceFileName", "Program"),
+            ("ServiceType", "Type"),
+            ("ServiceStartType", "Start mode"),
+            ("ServiceAccount", "Account"),
+        ],
+        (SECURITY, 4702) => &[("TaskName", "Task"), ("TaskContentNew", "Definition")],
+        (SECURITY, 4719) => &[("SubcategoryGuid", "Subcategory")],
+        (SECURITY, 4616) => &[("PreviousTime", "Before"), ("NewTime", "After"), ("ProcessName", "Program")],
+        (SYSTEM, 7040) => &[("param1", "Service"), ("param2", "Before"), ("param3", "After"), ("param4", "Service name")],
+        (SYSMON, 1) => &[("Image", "Program"), ("CommandLine", "Command line"), ("ParentImage", "Parent"), ("User", "By"), ("Hashes", "Hashes")],
+        (SYSMON, 3) => &[
+            ("Image", "Program"),
+            ("DestinationIp", "To"),
+            ("DestinationHostname", "Host"),
+            ("DestinationPort", "Port"),
+            ("Protocol", "Protocol"),
+            ("User", "By"),
+        ],
+        (SYSMON, 6) => &[("ImageLoaded", "Driver"), ("Signed", "Signed"), ("Signature", "Signature"), ("SignatureStatus", "Signature status"), ("Hashes", "Hashes")],
+        (SYSMON, 8) => &[("SourceImage", "Program"), ("TargetImage", "Target"), ("StartModule", "Start module"), ("StartFunction", "Start function")],
+        (SYSMON, 10) => &[("SourceImage", "Program"), ("TargetImage", "Target"), ("GrantedAccess", "Access")],
+        (SYSMON, 19) => &[("Name", "Name"), ("Query", "Query"), ("Operation", "Operation"), ("User", "By")],
+        (SYSMON, 20) => &[("Name", "Name"), ("Type", "Type"), ("Destination", "Command"), ("Operation", "Operation"), ("User", "By")],
+        (SYSMON, 21) => &[("Consumer", "Consumer"), ("Filter", "Filter"), ("Operation", "Operation"), ("User", "By")],
+        (SYSMON, 25) => &[("Image", "Program"), ("Type", "Tampering"), ("User", "By")],
         _ => &[],
     }
 }
@@ -105,6 +212,7 @@ fn log_name(channel: &str) -> &str {
         DEFENDER => "Microsoft Defender",
         TASKS => "Task Scheduler",
         POWERSHELL => "PowerShell",
+        SYSMON => "Sysmon",
         c => c,
     }
 }
@@ -132,7 +240,7 @@ fn subject(it: &SysItem) -> String {
     if let (Some(m), Some(g)) = (it.get("Member"), it.get("Group")) {
         return crate::text::cut(&format!("{} → {}", m, g), 80);
     }
-    ["Service", "Task", "Threat", "Account", "Member", "Group", "Cleared log", "File"]
+    ["Service", "Task", "Threat", "Account", "Member", "Group", "Cleared log", "File", "Program", "Driver", "Name", "Consumer", "Subcategory"]
         .iter()
         .find_map(|k| it.get(k).filter(|v| !v.is_empty()))
         .map(|v| crate::text::cut(v, 80))
@@ -158,8 +266,9 @@ fn item(e: &EventRecord) -> SysItem {
         it.set("By", who);
     }
     match (e.channel.as_str(), e.id) {
-        (SECURITY, 4624) => it.set("Account", account(get(e, "TargetDomainName"), get(e, "TargetUserName"))),
+        (SECURITY, 4624 | 4648 | 4724 | 4738) => it.set("Account", account(get(e, "TargetDomainName"), get(e, "TargetUserName"))),
         (SECURITY, 1102) => it.set("Cleared log", SECURITY),
+        (SECURITY, 4719) => it.set("Changes", audit_changes(get(e, "AuditPolicyChanges"))),
         // Judged on the whole script, of which only the start is kept
         (POWERSHELL, 4104) => {
             if let Some(c) = script_concern(get(e, "ScriptBlockText")) {
@@ -214,14 +323,82 @@ pub(crate) fn script_concern(script: &str) -> Option<&'static str> {
     }
 }
 
+/// "%%8448, %%8451" (the changes of event 4719) in words.
+fn audit_changes(codes: &str) -> String {
+    codes
+        .split(',')
+        .map(str::trim)
+        .filter(|c| !c.is_empty() && *c != "-")
+        .map(|c| match c {
+            "%%8448" => "Success removed",
+            "%%8449" => "Success added",
+            "%%8450" => "Failure removed",
+            "%%8451" => "Failure added",
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Microsoft Defender logs every change of its settings: only exclusions and protections turned
-/// off are kept.
+/// off are kept. Sysmon's accesses to lsass are kept only when they are (the query asks for them
+/// in the usual cases of the path).
 fn keep(e: &EventRecord) -> bool {
+    if e.channel == SYSMON && e.id == 10 {
+        return get(e, "TargetImage").to_lowercase().ends_with(r"\lsass.exe");
+    }
     if !(e.channel == DEFENDER && e.id == 5007) {
         return true;
     }
     let v = format!("{} {}", get(e, "Old Value"), get(e, "New Value")).to_lowercase();
     v.contains("\\exclusions\\") || v.contains("disable") || v.contains("tamperprotection")
+}
+
+/// Network share accesses (5140) and accesses to files of shares (5145), one item per kind,
+/// local day, share and account: (id, day, share, account) -> (count, latest time, sources).
+fn share_accesses(events: &[&EventRecord]) -> Vec<SysItem> {
+    #[derive(Default)]
+    struct Day {
+        count: u64,
+        latest: u64,
+        from: Vec<String>,
+    }
+    let mut days: BTreeMap<(u32, String, String, String), Day> = BTreeMap::new();
+    for e in events {
+        let time = crate::win::format_filetime(e.time);
+        let day = time.get(..10).unwrap_or("").to_string();
+        let who = by(e);
+        let share = get(e, "ShareName").to_string();
+        let d = days.entry((e.id, day, share, if who.is_empty() { "(no name)".into() } else { who })).or_default();
+        d.count += 1;
+        d.latest = d.latest.max(e.time);
+        let src = get(e, "IpAddress");
+        if !src.is_empty() && src != "-" && d.from.len() < 5 && !d.from.iter().any(|x| x == src) {
+            d.from.push(src.to_string());
+        }
+    }
+    days.into_iter()
+        .map(|((id, day, share, who), d)| {
+            let what = label(SECURITY, id);
+            let mut it = SysItem::new("events", format!("{} · {}: {} by {} ({})", day, what, share, who, log_name(SECURITY)));
+            it.set("Time", crate::win::format_filetime(d.latest));
+            it.set("Event", what);
+            it.set("Log", log_name(SECURITY));
+            it.set("Event ID", id.to_string());
+            it.set("Share", share);
+            it.set("Account", who);
+            it.set("Accesses", d.count.to_string());
+            if !d.from.is_empty() {
+                it.set("From", d.from.join(", "));
+            }
+            it
+        })
+        .collect()
+}
+
+/// Events grouped rather than kept one by one.
+fn grouped(e: &EventRecord) -> bool {
+    e.channel == SECURITY && matches!(e.id, 4625 | 5140 | 5145)
 }
 
 /// Failed logons, one item per local day and account: (day, account) -> (count, latest time,
@@ -277,8 +454,10 @@ pub fn important_events() -> Vec<SysItem> {
     let scan = read_events(QUERIES, DAYS);
     let mut out: Vec<SysItem> = Vec::new();
     let failures: Vec<&EventRecord> = scan.events.iter().filter(|e| e.channel == SECURITY && e.id == 4625).collect();
-    out.extend(scan.events.iter().filter(|e| !(e.channel == SECURITY && e.id == 4625) && keep(e)).map(item));
+    let shares: Vec<&EventRecord> = scan.events.iter().filter(|e| e.channel == SECURITY && matches!(e.id, 5140 | 5145)).collect();
+    out.extend(scan.events.iter().filter(|e| !grouped(e) && keep(e)).map(item));
     out.extend(failed_logons(&failures));
+    out.extend(share_accesses(&shares));
     for (channel, why) in &scan.problems {
         if why.contains("not found on this PC") {
             continue;
@@ -317,6 +496,88 @@ pub fn drop_unread(sa: &mut Vec<SysItem>, sb: &mut Vec<SysItem>) -> Vec<String> 
     left
 }
 
+/// When the older snapshot was taken by a version of DeltaScope that did not look for the kinds
+/// of events added since (processes created, Sysmon...), both sides leave them out, so that they
+/// do not show as added. Returns what the warning calls them, when some were left out.
+pub fn drop_unrecorded(older: Version, sa: &mut Vec<SysItem>, sb: &mut Vec<SysItem>) -> Option<&'static str> {
+    if !older.before(NEW_EVENTS_SINCE) {
+        return None;
+    }
+    let new = |i: &SysItem| {
+        let log = i.get("Log").unwrap_or("");
+        let id: u32 = i.get("Event ID").and_then(|n| n.parse().ok()).unwrap_or(0);
+        i.category == "events" && NEW_EVENTS.iter().any(|(l, ids)| *l == log && (ids.is_empty() || ids.contains(&id)))
+    };
+    let mut dropped = false;
+    for v in [sa, sb] {
+        let n = v.len();
+        v.retain(|i| !new(i));
+        dropped |= v.len() < n;
+    }
+    dropped.then_some("the kinds of important events it did not look for (processes created, network shares accessed, Sysmon...)")
+}
+
+/// A service whose program runs a command, a script or a program from a user folder
+/// (`program` is lower case).
+fn suspicious_service(program: &str) -> bool {
+    rules::script_reason(program).is_some()
+        || program.contains("cmd.exe")
+        || program.contains("%comspec%")
+        || program.contains("\\admin$")
+        || rules::command_files(program).iter().any(|f| rules::in_user_writable(f))
+}
+
+/// "2026-12-19T20:50:00.1234567Z" -> seconds since 1970 (UTC).
+fn iso_seconds(s: &str) -> Option<i64> {
+    let b = s.trim().as_bytes();
+    let num = |r: std::ops::Range<usize>| std::str::from_utf8(b.get(r)?).ok()?.parse::<i64>().ok();
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (h, mi, sec) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    // Days from 1970-01-01 to the date (proleptic Gregorian calendar)
+    let (y2, m2) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let doy = (153 * m2 + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some((era * 146_097 + doe - 719_468) * 86_400 + h * 3600 + mi * 60 + sec)
+}
+
+/// The system time was set by something else than a program that keeps the clock on time, by
+/// more than a few minutes.
+fn odd_time_change(it: &SysItem) -> bool {
+    let program = it.get("Program").unwrap_or("").to_lowercase();
+    if program.is_empty() || program == "-" || TIME_KEEPERS.iter().any(|k| crate::model::path_file_name(&program) == *k) {
+        return false;
+    }
+    match (it.get("Before").and_then(iso_seconds), it.get("After").and_then(iso_seconds)) {
+        (Some(a), Some(b)) => (b - a).abs() >= BIG_TIME_CHANGE,
+        _ => true,
+    }
+}
+
+/// "\\*\C$" or "\\*\ADMIN$".
+fn admin_share(share: &str) -> bool {
+    let name = share.rsplit('\\').next().unwrap_or("");
+    name.eq_ignore_ascii_case("ADMIN$") || (name.len() == 2 && name.as_bytes()[0].is_ascii_alphabetic() && name.ends_with('$'))
+}
+
+/// An address of this PC itself.
+fn local_address(a: &str) -> bool {
+    a.is_empty() || a == "-" || a == "::1" || a.starts_with("127.") || a.eq_ignore_ascii_case("localhost")
+}
+
+/// Events seen often, which are noise in comparisons unless they deserve a look.
+fn frequent(it: &SysItem) -> bool {
+    let id: u32 = it.get("Event ID").and_then(|n| n.parse().ok()).unwrap_or(0);
+    match it.get("Log").unwrap_or("") {
+        "PowerShell" => id == 4104,
+        SECURITY => matches!(id, 4625 | 4688 | 4648 | 4738 | 4616 | 5140 | 5145),
+        SYSTEM => id == 7040,
+        "Sysmon" => matches!(id, 1 | 3 | 6),
+        _ => false,
+    }
+}
+
 /// Why an event deserves a look.
 pub fn reason(it: &SysItem) -> Option<&'static str> {
     if it.key.ends_with(UNREADABLE) {
@@ -326,23 +587,39 @@ pub fn reason(it: &SysItem) -> Option<&'static str> {
     let log = it.get("Log").unwrap_or("");
     let lower = |k: &str| it.get(k).unwrap_or("").to_lowercase();
     match (log, id) {
-        (SYSTEM, 7045) => {
-            let program = lower("Program");
-            if rules::script_reason(&program).is_some()
-                || program.contains("cmd.exe")
-                || program.contains("%comspec%")
-                || program.contains("\\admin$")
-                || rules::command_files(&program).iter().any(|f| rules::in_user_writable(f))
-            {
-                Some("A service that runs a command, a script or a program from a user folder was installed")
-            } else {
-                None
-            }
-        }
+        (SYSTEM, 7045) | (SECURITY, 4697) => suspicious_service(&lower("Program"))
+            .then_some("A service that runs a command, a script or a program from a user folder was installed"),
         (SYSTEM, 104) | (SECURITY, 1102) => Some("An event log was cleared (often done to hide what happened)"),
         (SECURITY, 4698) | ("Task Scheduler", 106) => {
             rules::script_reason(&lower("Definition")).map(|_| "A scheduled task that starts a script or an encoded command was created")
         }
+        (SECURITY, 4702) => rules::script_reason(&lower("Definition")).map(|_| "A scheduled task was changed to start a script or an encoded command"),
+        (SECURITY, 4688) | ("Sysmon", 1) => rules::script_reason(&lower("Command line")),
+        (SECURITY, 4719) if lower("Changes").contains("removed") => {
+            Some("Auditing was turned off for part of the Security log (often done to hide what happens next)")
+        }
+        (SECURITY, 4724) => Some("The password of an account was reset by another account"),
+        (SECURITY, 4616) if odd_time_change(it) => {
+            Some("The system time was changed by a program other than the time service (it can make files and events look older or newer)")
+        }
+        (SECURITY, 5140 | 5145) if admin_share(it.get("Share").unwrap_or("")) && !it.get("From").unwrap_or("").split(", ").all(local_address) => {
+            Some("An administrative share (C$, ADMIN$) was accessed from another PC: tools that take control of PCs copy their programs there")
+        }
+        (SYSTEM, 7040) => {
+            let service = it.get("Service name").unwrap_or("");
+            let after = lower("After");
+            (SECURITY_SERVICES.iter().any(|s| s.eq_ignore_ascii_case(service)) && DISABLED_WORDS.iter().any(|w| after.contains(w)))
+                .then_some("A security service (Microsoft Defender, the firewall, Windows Security Center, the event log, Sysmon...) was disabled")
+        }
+        ("Sysmon", 6) if lower("Signed") == "false" => Some("A driver that is not signed was loaded into the kernel"),
+        ("Sysmon", 8) => Some("A program started a thread in another program (a way to inject code into it)"),
+        ("Sysmon", 10)
+            if u32::from_str_radix(lower("Access").trim_start_matches("0x"), 16).is_ok_and(|a| a & 0x10 != 0) =>
+        {
+            Some("A program read the memory of lsass, which holds the passwords of the accounts signed in")
+        }
+        ("Sysmon", 19..=21) => Some("A WMI event subscription was created or changed (a stealthy way to start a program)"),
+        ("Sysmon", 25) => Some("A program's code was replaced in memory (process hollowing or herpaderping)"),
         ("Microsoft Defender", 1116 | 1117) => Some("Microsoft Defender found a threat"),
         ("Microsoft Defender", 5001 | 5010 | 5012) => Some("A protection of Microsoft Defender was turned off"),
         ("Microsoft Defender", 5007) if lower("After").contains("\\exclusions\\") => Some("An exclusion was added to Microsoft Defender"),
@@ -370,8 +647,9 @@ pub fn classify(c: &mut Change) {
     let before = c.old_item.as_ref().and_then(reason);
     match (c.kind, now) {
         (ChangeKind::Added, _) => {
-            // Script blocks Windows found suspicious and single failed logons are common
-            let minor = matches!(c.new_item.as_ref().and_then(|i| i.get("Event ID")), Some("4104" | "4625"));
+            // Script blocks Windows found suspicious, single failed logons, processes created...
+            // are common
+            let minor = c.new_item.as_ref().is_some_and(frequent);
             c.noise = now.is_none() && minor;
             if let Some(r) = now {
                 c.add_reason(r);
@@ -450,6 +728,132 @@ mod tests {
         assert!(reason(admin).is_some());
         let guest = items.iter().find(|i| i.get("Account") == Some(r"PC\guest")).unwrap();
         assert!(reason(guest).is_none());
+    }
+
+    #[test]
+    fn new_kinds_of_events() {
+        let process = item(&event(SECURITY, 4688, &[("NewProcessName", r"C:\Windows\System32\mshta.exe"), ("CommandLine", "mshta http://x/a.hta"), ("SubjectUserName", "bob")]));
+        assert!(process.key.contains("Process created: C:\\Windows\\System32\\mshta.exe (Security #42)"), "{}", process.key);
+        assert_eq!(process.get("Command line"), Some("mshta http://x/a.hta"));
+        assert!(reason(&process).is_some());
+        let plain = item(&event(SECURITY, 4688, &[("NewProcessName", r"C:\Windows\notepad.exe"), ("CommandLine", "notepad")]));
+        assert!(reason(&plain).is_none());
+        let mut c = crate::compare::sys_change(&plain, ChangeKind::Added);
+        classify(&mut c);
+        assert!(c.noise);
+        let explicit = item(&event(SECURITY, 4648, &[("TargetUserName", "admin"), ("TargetDomainName", "PC2"), ("TargetServerName", "pc2")]));
+        assert_eq!(explicit.get("Account"), Some(r"PC2\admin"));
+        assert!(reason(&explicit).is_none());
+        let svc = item(&event(SECURITY, 4697, &[("ServiceName", "x"), ("ServiceFileName", r"%COMSPEC% /c echo")]));
+        assert!(reason(&svc).is_some());
+        let task = item(&event(SECURITY, 4702, &[("TaskName", r"\Updater"), ("TaskContentNew", "<Exec>powershell -enc AAAA</Exec>")]));
+        assert!(reason(&task).unwrap().contains("changed"));
+        let audit = item(&event(SECURITY, 4719, &[("SubcategoryGuid", "{0CCE922B-69AE-11D9-BED3-505054503030}"), ("AuditPolicyChanges", "%%8448, %%8450")]));
+        assert_eq!(audit.get("Changes"), Some("Success removed, Failure removed"));
+        assert!(reason(&audit).is_some());
+        let added = item(&event(SECURITY, 4719, &[("AuditPolicyChanges", "%%8449")]));
+        assert!(reason(&added).is_none());
+        assert!(reason(&item(&event(SECURITY, 4724, &[("TargetUserName", "alice")]))).is_some());
+        let time = |program: &str, before: &str, after: &str| {
+            item(&event(SECURITY, 4616, &[("ProcessName", program), ("PreviousTime", before), ("NewTime", after)]))
+        };
+        assert!(reason(&time(r"C:\Windows\System32\svchost.exe", "2026-12-19T10:00:00.0Z", "2025-01-01T10:00:00.0Z")).is_none());
+        assert!(reason(&time(r"C:\Tools\settime.exe", "2026-12-19T10:00:00.0Z", "2025-01-01T10:00:00.0Z")).is_some());
+        assert!(reason(&time(r"C:\Tools\settime.exe", "2026-12-19T10:00:00.0Z", "2026-12-19T10:01:00.0Z")).is_none());
+        let start = |service: &str, after: &str| item(&event(SYSTEM, 7040, &[("param1", "x"), ("param2", "auto start"), ("param3", after), ("param4", service)]));
+        assert!(reason(&start("WinDefend", "disabled")).is_some());
+        assert!(reason(&start("mpssvc", "désactivé")).is_some());
+        assert!(reason(&start("BITS", "disabled")).is_none());
+        assert!(reason(&start("WinDefend", "demand start")).is_none());
+        assert!(frequent(&start("BITS", "demand start")));
+    }
+
+    #[test]
+    fn sysmon_events() {
+        let sys = |id: u32, data: &[(&str, &str)]| item(&event(SYSMON, id, data));
+        let p = sys(1, &[("Image", r"C:\Windows\System32\cmd.exe"), ("CommandLine", "cmd /c wscript x.vbs"), ("User", r"PC\bob")]);
+        assert_eq!(p.get("Log"), Some("Sysmon"));
+        assert_eq!(p.get("By"), Some(r"PC\bob"));
+        assert!(reason(&p).is_some());
+        assert!(reason(&sys(3, &[("Image", r"C:\x.exe"), ("DestinationIp", "1.2.3.4")])).is_none());
+        assert!(frequent(&sys(3, &[])));
+        assert!(reason(&sys(6, &[("ImageLoaded", r"C:\x.sys"), ("Signed", "false")])).is_some());
+        assert!(reason(&sys(6, &[("ImageLoaded", r"C:\x.sys"), ("Signed", "true")])).is_none());
+        assert!(reason(&sys(8, &[("SourceImage", r"C:\x.exe"), ("TargetImage", r"C:\Windows\explorer.exe")])).is_some());
+        assert!(reason(&sys(10, &[("TargetImage", r"C:\Windows\system32\lsass.exe"), ("GrantedAccess", "0x1010")])).is_some());
+        assert!(reason(&sys(10, &[("TargetImage", r"C:\Windows\system32\lsass.exe"), ("GrantedAccess", "0x1000")])).is_none());
+        assert!(keep(&event(SYSMON, 10, &[("TargetImage", r"C:\WINDOWS\SYSTEM32\LSASS.EXE")])));
+        assert!(!keep(&event(SYSMON, 10, &[("TargetImage", r"C:\Windows\explorer.exe")])));
+        let wmi = sys(20, &[("Name", "Updater"), ("Destination", "powershell -enc x")]);
+        assert!(wmi.key.contains("WMI event consumer: Updater (Sysmon #42)"), "{}", wmi.key);
+        assert!(reason(&wmi).is_some());
+        assert!(reason(&sys(25, &[("Image", r"C:\x.exe"), ("Type", "Image is replaced")])).is_some());
+    }
+
+    #[test]
+    fn share_accesses_are_grouped() {
+        let mk = |id: u32, share: &str, ip: &str| event(SECURITY, id, &[("ShareName", share), ("IpAddress", ip), ("SubjectUserName", "bob"), ("SubjectDomainName", "PC")]);
+        let v = [mk(5140, r"\\*\C$", "10.0.0.5"), mk(5140, r"\\*\C$", "10.0.0.5"), mk(5140, r"\\*\IPC$", "10.0.0.5"), mk(5145, r"\\*\C$", "::1")];
+        let refs: Vec<&EventRecord> = v.iter().collect();
+        let items = share_accesses(&refs);
+        assert_eq!(items.len(), 3);
+        let c = items.iter().find(|i| i.get("Event ID") == Some("5140") && i.get("Share") == Some(r"\\*\C$")).unwrap();
+        assert_eq!(c.get("Accesses"), Some("2"));
+        assert_eq!(c.get("Account"), Some(r"PC\bob"));
+        assert!(reason(c).is_some());
+        let ipc = items.iter().find(|i| i.get("Share") == Some(r"\\*\IPC$")).unwrap();
+        assert!(reason(ipc).is_none());
+        let local = items.iter().find(|i| i.get("Event ID") == Some("5145")).unwrap();
+        assert!(reason(local).is_none());
+        assert!(grouped(&v[0]) && !grouped(&event(SECURITY, 4688, &[])));
+    }
+
+    #[test]
+    fn new_kinds_are_left_out_against_older_versions() {
+        let ev = |log: &str, id: &str| {
+            let mut it = SysItem::new("events", format!("{} {}", log, id));
+            it.set("Log", log);
+            it.set("Event ID", id);
+            it
+        };
+        let old = vec![ev("System", "7045"), ev("Security", "4625")];
+        let new = vec![ev("System", "7045"), ev("Security", "4625"), ev("Security", "4688"), ev("System", "7040"), ev("Sysmon", "1"), ev("Sysmon", "3")];
+        let (mut a, mut b) = (old.clone(), new.clone());
+        assert!(drop_unrecorded(Version::Release("1.4.0"), &mut a, &mut b).is_some());
+        assert_eq!(b, old);
+        assert!(drop_unrecorded(Version::Dev("2.5.0"), &mut old.clone(), &mut new.clone()).is_some());
+        let (mut a, mut b) = (new.clone(), new.clone());
+        assert!(drop_unrecorded(Version::Release("1.5.0"), &mut a, &mut b).is_none());
+        assert_eq!(b, new);
+    }
+
+    #[test]
+    fn times_and_codes() {
+        assert_eq!(iso_seconds("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(iso_seconds("2000-03-01T00:00:01.5Z"), Some(951_868_801));
+        assert_eq!(iso_seconds("garbage"), None);
+        assert_eq!(audit_changes("%%8449, %%8451"), "Success added, Failure added");
+        assert_eq!(audit_changes("-"), "");
+    }
+
+    #[test]
+    fn new_events_of_this_pc() {
+        let started = std::time::Instant::now();
+        let items = important_events();
+        let mut counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for i in &items {
+            *counts.entry((i.get("Log").unwrap_or("").to_string(), i.get("Event ID").unwrap_or("").to_string())).or_default() += 1;
+        }
+        println!("Important events: {} items in {:?}", items.len(), started.elapsed());
+        for ((log, id), n) in &counts {
+            println!("    {} {}: {} items, {} with a point of interest", log, id, n, items.iter().filter(|i| i.get("Log") == Some(log) && i.get("Event ID") == Some(id) && reason(i).is_some()).count());
+        }
+        for i in items.iter().filter(|i| i.key.ends_with(UNREADABLE)) {
+            println!("    not read: {}", i.key);
+        }
+        if crate::win::is_admin() {
+            assert!(!items.iter().any(|i| i.key.ends_with(UNREADABLE) && i.get("Log") == Some(SECURITY)));
+        }
     }
 
     #[test]

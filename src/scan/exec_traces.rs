@@ -1,5 +1,5 @@
-//! Traces of program execution that Windows keeps on its own: Prefetch, BAM/DAM, UserAssist and
-//! ShimCache (AppCompatCache).
+//! Traces of program execution that Windows keeps on its own: Prefetch, BAM/DAM, UserAssist,
+//! ShimCache (AppCompatCache) and Amcache.
 //!
 //! [`read_traces`] reads every source the current process is allowed to read. A source that
 //! cannot be read is listed in [`TraceScan::problems`] with a short reason; the others still work.
@@ -12,6 +12,7 @@
 //! | BAM/DAM    | `HKLM\SYSTEM\CurrentControlSet\Services\{bam,dam}\State\UserSettings\<SID>` | administrators |
 //! | UserAssist | `Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist\{GUID}\Count` in `HKCU` and the user hives loaded under `HKU` | the user; other users' hives: administrators |
 //! | ShimCache  | `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\AppCompatCache`      | users |
+//! | Amcache    | `%SystemRoot%\AppCompat\Programs\Amcache.hve`, `Root\InventoryApplicationFile`, and `InventoryApplicationFile.db` next to it on recent Windows 11 | administrators |
 //!
 //! What each source means:
 //! - **Prefetch**: one `.pf` file per program (per command line for hosts such as `svchost.exe`
@@ -28,6 +29,10 @@
 //!   first, with the file's last modification time. On Windows 10/11 an entry does not prove
 //!   that the program ran. The cache is saved to the registry at shutdown only, so programs first
 //!   seen since the last restart are missing.
+//! - **Amcache**: the inventory of executables Windows keeps for its compatibility checks, with
+//!   their SHA-1, product, publisher, version, size and link date, and when Windows recorded
+//!   them. Like ShimCache, an entry proves that the program was on the PC, not that it ran. The
+//!   hive is copied first (see the `amcache` module).
 //!
 //! The parsers ([`decompress_mam`], [`parse_prefetch`], [`parse_shimcache`],
 //! [`parse_userassist`]) work on raw bytes, so they also accept files and values copied from
@@ -94,15 +99,18 @@ pub enum TraceSource {
     UserAssist,
     /// The application compatibility cache (AppCompatCache).
     ShimCache,
+    /// The inventory of programs in Amcache.hve.
+    Amcache,
 }
 
 impl TraceSource {
     /// Every source, in the order [`read_traces`] reads them.
-    pub const ALL: [TraceSource; 4] = [
+    pub const ALL: [TraceSource; 5] = [
         TraceSource::Prefetch,
         TraceSource::Bam,
         TraceSource::UserAssist,
         TraceSource::ShimCache,
+        TraceSource::Amcache,
     ];
 
     /// Short display name.
@@ -112,7 +120,14 @@ impl TraceSource {
             TraceSource::Bam => "BAM/DAM",
             TraceSource::UserAssist => "UserAssist",
             TraceSource::ShimCache => "ShimCache",
+            TraceSource::Amcache => "Amcache",
         }
+    }
+
+    /// Whether a trace of this source proves that the program ran (ShimCache and Amcache only
+    /// prove that it was on the PC).
+    pub fn proves_run(self) -> bool {
+        !matches!(self, TraceSource::ShimCache | TraceSource::Amcache)
     }
 }
 
@@ -134,8 +149,11 @@ pub struct Trace {
     pub file_time: u64,
     /// ShimCache: position in the cache (0 = most recent); 0 otherwise.
     pub position: u32,
-    /// Prefetch: the .pf file name; BAM: "bam" or "dam"; UserAssist: the GUID of the Count key.
+    /// Prefetch: the .pf file name; BAM: "bam" or "dam"; UserAssist: the GUID of the Count key;
+    /// Amcache: the SHA-1.
     pub detail: String,
+    /// Properties of the program this source gives (Amcache: SHA-1, product, publisher...).
+    pub facts: Vec<(&'static str, String)>,
 }
 
 impl Trace {
@@ -149,6 +167,7 @@ impl Trace {
             file_time: 0,
             position: 0,
             detail: String::new(),
+            facts: Vec::new(),
         }
     }
 
@@ -198,6 +217,7 @@ pub fn read_traces() -> TraceScan {
     read_bam(&mut scan, &devices);
     read_userassist(&mut scan);
     read_shimcache(&mut scan, &devices);
+    read_amcache(&mut scan);
     scan
 }
 
@@ -652,7 +672,7 @@ fn volume_serials() -> Vec<(u32, String)> {
 /// file system stores ("C:\Windows\System32\cmd.exe"), one component at a time, as far as the
 /// folders can be listed; the rest is kept as recorded. `cache` keeps the folders and files
 /// already looked up (key: upper-case path).
-fn true_case_path(path: &str, cache: &mut HashMap<String, Option<String>>) -> String {
+pub(crate) fn true_case_path(path: &str, cache: &mut HashMap<String, Option<String>>) -> String {
     let bytes = path.as_bytes();
     if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
         return path.to_string();
@@ -826,7 +846,7 @@ fn parse_bam_value(name: &str, data: &[u8]) -> Option<u64> {
 
 /// NT device path → drive of every drive letter ("\Device\HarddiskVolume3" → "C:"), from
 /// `QueryDosDeviceW`. Drives that are not plain devices (SUBST drives) are left out.
-fn dos_device_map() -> Vec<(String, String)> {
+pub(crate) fn dos_device_map() -> Vec<(String, String)> {
     let mut map = Vec::new();
     let mut buffer = vec![0u16; 1024];
     for drive in drive_letters() {
@@ -850,7 +870,7 @@ fn dos_device_map() -> Vec<(String, String)> {
 /// path ("C:\Windows\System32\cmd.exe") with a device → drive mapping such as
 /// [`dos_device_map`] returns. Network paths ("\Device\Mup\server\share\...") become UNC paths.
 /// Returns `None` when no device matches (an app ID, a volume without a drive letter...).
-fn device_path_to_win32(path: &str, devices: &[(String, String)]) -> Option<String> {
+pub(crate) fn device_path_to_win32(path: &str, devices: &[(String, String)]) -> Option<String> {
     if let Some(rest) = strip_prefix_ignore_case(path, r"\Device\Mup\") {
         return Some(format!(r"\\{rest}"));
     }
@@ -1024,7 +1044,7 @@ fn tracks_app_launches(hive: &RegKey) -> bool {
 
 /// Whether an `HKEY_USERS` subkey is a user's hive: a local or domain account (S-1-5-21-...) or
 /// a Microsoft Entra ID account (S-1-12-1-...), but not its `*_Classes` hive.
-fn is_user_hive_name(name: &str) -> bool {
+pub(crate) fn is_user_hive_name(name: &str) -> bool {
     (name.starts_with("S-1-5-21-") || name.starts_with("S-1-12-1-"))
         && !name.to_ascii_lowercase().ends_with("_classes")
 }
@@ -1136,9 +1156,9 @@ fn known_folder_path(guid_text: &str) -> Option<String> {
     path.filter(|path| !path.is_empty())
 }
 
-/// Known folder lookups for UserAssist, cached, with the per-user folders of other accounts
-/// moved to their own profile.
-struct KnownFolders {
+/// Known folder lookups for UserAssist and ShellBags, cached, with the per-user folders of other
+/// accounts moved to their own profile.
+pub(crate) struct KnownFolders {
     current_sid: String,
     /// The current user's profile folder (`C:\Users\<name>`).
     current_profile: Option<String>,
@@ -1149,7 +1169,7 @@ struct KnownFolders {
 }
 
 impl KnownFolders {
-    fn new(current_sid: &str) -> KnownFolders {
+    pub(crate) fn new(current_sid: &str) -> KnownFolders {
         KnownFolders {
             current_sid: current_sid.to_string(),
             // FOLDERID_Profile.
@@ -1162,7 +1182,7 @@ impl KnownFolders {
     /// Folder of `guid` for the account `sid`. The shell only gives the current user's folders:
     /// for another account, a folder inside the current user's profile is moved to the same
     /// place in that account's profile; `None` if that profile is unknown.
-    fn resolve(&mut self, guid: &str, sid: &str) -> Option<String> {
+    pub(crate) fn resolve(&mut self, guid: &str, sid: &str) -> Option<String> {
         let path = self
             .paths
             .entry(guid.to_ascii_uppercase())
@@ -1247,6 +1267,28 @@ pub(crate) fn current_user_sid() -> Option<String> {
         sid
     };
     Some(sid)
+}
+
+// =================================================================================================
+// Amcache
+// =================================================================================================
+
+/// Reads the executables Amcache.hve lists (administrators only: its file belongs to them).
+fn read_amcache(scan: &mut TraceScan) {
+    let source = TraceSource::Amcache;
+    if !crate::win::is_admin() {
+        scan.problems.push((source, ACCESS_DENIED_ADMIN.to_string()));
+        return;
+    }
+    match super::amcache::read() {
+        Ok(files) => scan.traces.extend(files.into_iter().map(|f| {
+            let mut trace = Trace::new(source, f.path.clone());
+            trace.facts = f.facts();
+            trace.detail = f.sha1;
+            trace
+        })),
+        Err(why) => scan.problems.push((source, why)),
+    }
 }
 
 // =================================================================================================

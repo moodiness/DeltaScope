@@ -250,6 +250,8 @@ pub fn run(path_a: &str, path_b: &str, p: &ScanProgress, check_signatures: bool)
         }
         let older = if recorded_as(&res.a).before(recorded_as(&res.b)) { &res.a } else { &res.b };
         let mut left_out = drop_unrecorded(recorded_as(older), &mut sa, &mut sb);
+        left_out.extend(crate::scan::executed::drop_unrecorded(recorded_as(older), &mut sa, &mut sb).map(String::from));
+        left_out.extend(crate::scan::events::drop_unrecorded(recorded_as(older), &mut sa, &mut sb).map(String::from));
         if recorded_as(older).before(Dev("2.2.0")) && !older.admin && drop_unlisted(&mut sa, &mut sb) {
             left_out.push("services and drivers that Windows hides from standard users".to_string());
         }
@@ -268,6 +270,12 @@ pub fn run(path_a: &str, path_b: &str, p: &ScanProgress, check_signatures: bool)
         if drop_unread_category("hidden", &mut sa, &mut sb) {
             res.warnings.push(
                 "Files hidden from Windows can only be looked for as administrator, and only one of the two snapshots could: they are not compared."
+                    .into(),
+            );
+        }
+        if drop_unread_category("srum", &mut sa, &mut sb) {
+            res.warnings.push(
+                "The network use by program can only be read as administrator, and only one of the two snapshots could: it is not compared."
                     .into(),
             );
         }
@@ -1769,12 +1777,32 @@ pub fn sys_change(it: &SysItem, kind: ChangeKind) -> Change {
         "shadows" => &["Volume", "Created", "Maximum size"],
         "extensions" => &["Name", "Source", "Enabled"],
         "executed" => &["Last run", "Runs", "Seen by", "Accounts"],
+        "srum" => &[crate::scan::srum::SENT, crate::scan::srum::RECEIVED, crate::scan::srum::NETWORKS],
+        "shellbags" => &[crate::scan::recent::LAST_OPENED, crate::scan::shellbags::DRIVE, crate::scan::shellbags::STILL_THERE],
         "bits" => &[crate::scan::bits::PROGRAM, crate::scan::bits::FILES, "Owner"],
         "devices" => &["Name", crate::scan::devices::KIND, crate::scan::devices::FIRST_INSTALLED],
         "commands" => &[crate::scan::recent::TYPED_IN, crate::scan::recent::ACCOUNT],
         "hidden" => &["Type", "Size", "Created"],
         "opened" => &[crate::scan::recent::LAST_OPENED, crate::scan::recent::OPENED_WITH, crate::scan::recent::SEEN_BY],
-        "events" => &["Program", "Threat", "Path", "Account", "Member", "Failed logons", "From", "Script", "Definition", "After", "By"],
+        "events" => &[
+            "Program",
+            "Command line",
+            "Driver",
+            "Target",
+            "Threat",
+            "Path",
+            "Share",
+            "Account",
+            "Member",
+            "Failed logons",
+            "Accesses",
+            "From",
+            "Script",
+            "Definition",
+            "Changes",
+            "After",
+            "By",
+        ],
         "trust" => &[crate::scan::trust::DLL, crate::scan::trust::FUNCTION, crate::scan::trust::FOR],
         "filters" => &[crate::scan::filters::ALTITUDE, crate::scan::filters::DRIVER, "Frame"],
         "credentials" => &[crate::scan::credentials::USER, crate::scan::credentials::TYPE, crate::scan::credentials::PERSISTENCE],
@@ -1836,6 +1864,8 @@ pub fn classify(changes: &mut [Change]) {
         // Security protections, network settings and Windows updates (deletions included)
         "events" => crate::scan::events::classify(c),
         "executed" => crate::scan::executed::classify(c),
+        "srum" => crate::scan::srum::classify(c),
+        "shellbags" => crate::scan::shellbags::classify(c),
         "commands" | "opened" => crate::scan::recent::classify(c),
         "protection" | "network" | "updates" => {
             if let Some(r) = crate::scan::protection::change_reason(c) {

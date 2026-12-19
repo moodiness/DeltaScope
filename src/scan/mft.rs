@@ -1345,6 +1345,335 @@ fn win_attributes(si: u32) -> u32 {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Raw read of one file
+// ---------------------------------------------------------------------------------------------
+
+/// Largest file `copy_locked_file` copies.
+const MAX_RAW_FILE: u64 = 4 << 30;
+/// Bytes read from the volume at once when copying a file.
+const RAW_CHUNK: u64 = 1 << 20;
+/// $DATA attribute flags: compressed by NTFS (the compression unit bits), encrypted (EFS).
+const DATA_COMPRESSED: u16 = 0x00FF;
+const DATA_ENCRYPTED: u16 = 0x4000;
+
+/// Copies the contents of a file that Windows keeps open without sharing it (a registry hive, a
+/// database), read from the clusters of its volume rather than through the file. For files on a
+/// local NTFS drive, with administrator rights (the volume is opened for reading). Sparse parts
+/// and the part past the valid data length are copied as zeros; files compressed by NTFS or by
+/// Windows (WOF) and encrypted files are refused. The copy is what the disk holds: what Windows
+/// keeps in its cache and has not written yet is missing. Returns the number of bytes copied.
+pub(crate) fn copy_locked_file(path: &str, out: &mut dyn std::io::Write) -> Result<u64, String> {
+    let letter = drive_letter(path).ok_or_else(|| format!("{}: not on a drive with a letter", path))?;
+    if !is_local_ntfs(letter) {
+        return Err(format!("{}: not on a local NTFS drive", path));
+    }
+    let (record, seq) = raw_file_reference(path)?;
+    let volume = PathSource::new(&format!(r"\\.\{}:", letter));
+    let h = volume.open_handle()?;
+    let bpc = volume_data(h.0)?.BytesPerCluster as u64;
+    if !bpc.is_power_of_two() || !(512..=1 << 21).contains(&bpc) {
+        return Err(format!("unexpected cluster size {}", bpc));
+    }
+    let mut rd = volume.open()?;
+    let base = raw_record(h.0, record)?;
+    if le16(&base, 16) != Some(seq) || le16(&base, 22).unwrap_or(0) & FRH_IN_USE == 0 {
+        return Err(format!("{}: the file changed while it was read", path));
+    }
+    let mut pieces: Vec<Vec<u8>> = Vec::new();
+    let mut others: Vec<u64> = Vec::new();
+    for (ty, a) in attributes(&base) {
+        match ty {
+            AT_DATA if attr_name(a).is_some_and(|n| n.is_empty()) => pieces.push(a.to_vec()),
+            AT_REPARSE_POINT if resident_value(a).and_then(|v| le32(v, 0)) == Some(IO_REPARSE_TAG_WOF) => {
+                return Err(format!("{}: the file is compressed by Windows", path));
+            }
+            AT_ATTRIBUTE_LIST => {
+                let list = match resident_value(a) {
+                    Some(v) => v.to_vec(),
+                    None => {
+                        let mut v = Vec::new();
+                        raw_copy_stream(rd.as_mut(), &raw_stream(&[a])?, bpc, &mut v)?;
+                        v
+                    }
+                };
+                others = raw_data_records(&list, record);
+            }
+            _ => {}
+        }
+    }
+    for r in others {
+        let b = raw_record(h.0, r)?;
+        if le64(&b, 0x20).unwrap_or(0) & REF_MASK != record {
+            return Err(format!("{}: the file changed while it was read", path));
+        }
+        pieces.extend(attributes(&b).filter(|(ty, a)| *ty == AT_DATA && attr_name(a).is_some_and(|n| n.is_empty())).map(|(_, a)| a.to_vec()));
+    }
+    let refs: Vec<&[u8]> = pieces.iter().map(Vec::as_slice).collect();
+    let stream = raw_stream(&refs).map_err(|e| format!("{}: {}", path, e))?;
+    raw_copy_stream(rd.as_mut(), &stream, bpc, out).map_err(|e| format!("{}: {}", path, e))
+}
+
+/// The unnamed $DATA stream of a file, gathered from its records.
+#[derive(Debug, PartialEq)]
+enum RawStream {
+    /// Small files: the contents are in the file record.
+    Resident(Vec<u8>),
+    /// The clusters of the stream (sorted, from cluster 0, `lcn` None where sparse), its size
+    /// and how much of it holds valid data.
+    Clusters { runs: Vec<Run>, size: u64, valid: u64 },
+}
+
+/// Record number and sequence number of a file, read from a handle that only reads attributes
+/// (Windows allows it even when another program keeps the file open without sharing it).
+fn raw_file_reference(path: &str) -> Result<(u64, u16), String> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+    };
+    let w = win::long_path(path);
+    let h = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(format!("{}: {}", path, win::error_message(win::last_error())));
+    }
+    let h = Handle(h);
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(h.0, &mut info) } == 0 {
+        return Err(format!("{}: {}", path, win::error_message(win::last_error())));
+    }
+    let id = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+    Ok((id & REF_MASK, (id >> 48) as u16))
+}
+
+/// One file record, read through NTFS (FSCTL_GET_NTFS_FILE_RECORD), its update sequence applied.
+fn raw_record(volume: HANDLE, record: u64) -> Result<Vec<u8>, String> {
+    let input = NTFS_FILE_RECORD_INPUT_BUFFER { FileReferenceNumber: record as i64 };
+    // FileReferenceNumber (8 bytes), FileRecordLength (4), then the record
+    let mut out = vec![0u8; 12 + 64 * 1024];
+    let mut got = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            volume,
+            FSCTL_GET_NTFS_FILE_RECORD,
+            &input as *const _ as *const c_void,
+            std::mem::size_of::<NTFS_FILE_RECORD_INPUT_BUFFER>() as u32,
+            out.as_mut_ptr() as *mut c_void,
+            out.len() as u32,
+            &mut got,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(win::error_message(win::last_error()));
+    }
+    // NTFS answers with the nearest record in use below the one asked for when it is free
+    let len = le32(&out, 8).unwrap_or(0) as usize;
+    if (got as usize) < 12 || le64(&out, 0).unwrap_or(0) & REF_MASK != record || len > got as usize - 12 {
+        return Err(format!("file record {} could not be read", record));
+    }
+    let mut b = out[12..12 + len].to_vec();
+    if b.get(..4) != Some(b"FILE") {
+        return Err(format!("file record {} is damaged", record));
+    }
+    // The record comes as NTFS keeps it in memory: its update sequence is usually applied already
+    let mut fixed = b.clone();
+    if apply_fixups(&mut fixed) {
+        b = fixed;
+    }
+    Ok(b)
+}
+
+/// The other records that hold pieces of the unnamed $DATA, from an attribute list.
+fn raw_data_records(list: &[u8], base: u64) -> Vec<u64> {
+    let mut v = Vec::new();
+    let mut off = 0usize;
+    while off + 0x1A <= list.len() {
+        let (ty, len) = (le32(list, off).unwrap_or(0), le16(list, off + 4).unwrap_or(0) as usize);
+        if len < 0x1A || off + len > list.len() {
+            break;
+        }
+        let rec = le64(list, off + 0x10).unwrap_or(0) & REF_MASK;
+        if ty == AT_DATA && list[off + 6] == 0 && rec != base && !v.contains(&rec) {
+            v.push(rec);
+        }
+        off += len;
+    }
+    v
+}
+
+/// The stream that the pieces of an attribute describe.
+fn raw_stream(pieces: &[&[u8]]) -> Result<RawStream, String> {
+    let first = pieces
+        .iter()
+        .find(|a| a.get(8) == Some(&0) || le64(a, 0x10) == Some(0))
+        .ok_or_else(|| "the file has no data".to_string())?;
+    if first[8] == 0 {
+        let v = resident_value(first).ok_or_else(|| "damaged file record".to_string())?;
+        return Ok(RawStream::Resident(v.to_vec()));
+    }
+    let (size, valid) = match (le64(first, 0x30), le64(first, 0x38)) {
+        (Some(s), Some(v)) => (s, v.min(s)),
+        _ => return Err("damaged file record".into()),
+    };
+    if size > MAX_RAW_FILE {
+        return Err(format!("the file is too large ({} bytes)", size));
+    }
+    let mut runs = Vec::new();
+    for a in pieces {
+        let flags = le16(a, 0x0C).unwrap_or(0);
+        if flags & DATA_ENCRYPTED != 0 {
+            return Err("the file is encrypted".into());
+        }
+        if flags & DATA_COMPRESSED != 0 {
+            return Err("the file is compressed by NTFS".into());
+        }
+        runs.extend(attr_runs(a).ok_or_else(|| "damaged run list".to_string())?);
+    }
+    runs.sort_by_key(|r| r.vcn);
+    let mut next = 0u64;
+    for r in &runs {
+        if r.vcn != next {
+            return Err("the run list has holes".into());
+        }
+        next = r.vcn + r.len;
+    }
+    Ok(RawStream::Clusters { runs, size, valid })
+}
+
+/// Writes a stream to `out`, its clusters read from the volume. Returns its size.
+fn raw_copy_stream(rd: &mut dyn DiskReader, s: &RawStream, bpc: u64, out: &mut dyn std::io::Write) -> Result<u64, String> {
+    let (runs, size, valid) = match s {
+        RawStream::Resident(v) => {
+            out.write_all(v).map_err(|e| e.to_string())?;
+            return Ok(v.len() as u64);
+        }
+        RawStream::Clusters { runs, size, valid } => (runs, *size, *valid),
+    };
+    let per_read = (RAW_CHUNK / bpc).max(1);
+    let mut buf = AlignedBuf::new((per_read * bpc) as usize);
+    let mut pos = 0u64;
+    for r in runs {
+        let mut done = 0u64;
+        while done < r.len && pos < size {
+            let n = (r.len - done).min(per_read);
+            let bytes = (n * bpc) as usize;
+            let take = (n * bpc).min(size - pos) as usize;
+            let b = &mut buf.bytes()[..bytes];
+            match r.lcn {
+                Some(lcn) if pos < valid => rd.read_at((lcn + done) * bpc, b)?,
+                _ => b.fill(0),
+            }
+            if pos + take as u64 > valid {
+                b[valid.saturating_sub(pos) as usize..take].fill(0);
+            }
+            out.write_all(&b[..take]).map_err(|e| e.to_string())?;
+            pos += take as u64;
+            done += n;
+        }
+    }
+    if pos < size {
+        return Err("the run list is shorter than the file".into());
+    }
+    Ok(pos)
+}
+
+#[cfg(test)]
+mod raw_read_tests {
+    use super::tests::{encode_runs, nonresident, resident};
+    use super::*;
+
+    struct Image(Vec<u8>);
+
+    impl DiskReader for Image {
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
+            let o = offset as usize;
+            buf.copy_from_slice(self.0.get(o..o + buf.len()).ok_or("read out of range")?);
+            Ok(())
+        }
+    }
+
+    fn copy(s: &RawStream, image: &[u8], bpc: u64) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        raw_copy_stream(&mut Image(image.to_vec()), s, bpc, &mut out)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn small_files_are_in_their_record() {
+        let a = resident(AT_DATA, "", b"hello");
+        let s = raw_stream(&[&a]).unwrap();
+        assert_eq!(s, RawStream::Resident(b"hello".to_vec()));
+        assert_eq!(copy(&s, &[], 512).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn clusters_sparse_runs_and_valid_length() {
+        let bpc = 512u64;
+        // A volume of 16 clusters, each filled with its number
+        let image: Vec<u8> = (0..16u8).flat_map(|c| std::iter::repeat_n(c + 1, bpc as usize)).collect();
+        // Clusters 3-4, two sparse ones, then cluster 9, in two pieces (the second from an
+        // extension record)
+        let first = nonresident(AT_DATA, "", 0, 3, &encode_runs(&[(2, Some(3)), (2, None)]), 5 * bpc - 100);
+        let second = nonresident(AT_DATA, "", 4, 4, &encode_runs(&[(1, Some(9))]), 0);
+        let s = raw_stream(&[&second, &first]).unwrap();
+        let out = copy(&s, &image, bpc).unwrap();
+        assert_eq!(out.len() as u64, 5 * bpc - 100);
+        assert!(out[..bpc as usize].iter().all(|&b| b == 4));
+        assert!(out[bpc as usize..2 * bpc as usize].iter().all(|&b| b == 5));
+        assert!(out[2 * bpc as usize..4 * bpc as usize].iter().all(|&b| b == 0));
+        assert!(out[4 * bpc as usize..].iter().all(|&b| b == 10));
+        // Past the valid data length, the clusters hold anything: zeros are copied
+        let mut short = first.clone();
+        short[0x38..0x40].copy_from_slice(&(bpc + 10).to_le_bytes());
+        let out = copy(&raw_stream(&[&short, &second]).unwrap(), &image, bpc).unwrap();
+        assert!(out[..bpc as usize + 10].iter().all(|&b| b != 0));
+        assert!(out[bpc as usize + 10..].iter().all(|&b| b == 0 || b == 10));
+        assert!(out[bpc as usize + 10..4 * bpc as usize].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn compressed_encrypted_and_damaged_streams_are_refused() {
+        let mut a = nonresident(AT_DATA, "", 0, 0, &encode_runs(&[(1, Some(3))]), 100);
+        a[0x0C] = 0x01;
+        assert!(raw_stream(&[&a]).unwrap_err().contains("compressed"));
+        a[0x0C] = 0;
+        a[0x0D] = 0x40;
+        assert!(raw_stream(&[&a]).unwrap_err().contains("encrypted"));
+        // The second piece starts after a gap
+        let first = nonresident(AT_DATA, "", 0, 0, &encode_runs(&[(1, Some(3))]), 3 * 512);
+        let later = nonresident(AT_DATA, "", 2, 2, &encode_runs(&[(1, Some(5))]), 0);
+        assert!(raw_stream(&[&first, &later]).unwrap_err().contains("holes"));
+        assert!(raw_stream(&[&later]).is_err());
+        // Runs that end before the file does
+        let s = raw_stream(&[&first]).unwrap();
+        assert!(copy(&s, &vec![0u8; 8 * 512], 512).is_err());
+    }
+
+    #[test]
+    fn attribute_lists_name_the_other_records() {
+        let entry = |ty: u32, name_len: u8, rec: u64| {
+            let mut e = vec![0u8; 0x20];
+            e[..4].copy_from_slice(&ty.to_le_bytes());
+            e[4..6].copy_from_slice(&0x20u16.to_le_bytes());
+            e[6] = name_len;
+            e[0x10..0x18].copy_from_slice(&(rec | 3 << 48).to_le_bytes());
+            e
+        };
+        let list = [entry(AT_STANDARD_INFORMATION, 0, 40), entry(AT_DATA, 0, 40), entry(AT_DATA, 0, 77), entry(AT_DATA, 4, 78), entry(AT_DATA, 0, 77)].concat();
+        assert_eq!(raw_data_records(&list, 40), vec![77]);
+        assert!(raw_data_records(&list[..0x10], 40).is_empty());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

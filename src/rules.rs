@@ -50,8 +50,10 @@ pub const CATEGORIES: &[(&str, &str)] = &[
     ("eventlogs", "Event logs"),
     ("shadows", "Shadow copies"),
     ("executed", "Programs run"),
+    ("srum", "Network use by program"),
     ("commands", "Commands typed"),
     ("opened", "Files opened recently"),
+    ("shellbags", "Folders opened"),
     ("events", "Important events"),
 ];
 
@@ -920,6 +922,8 @@ pub fn audit_reason_on(c: &Change, disk: &Disk) -> Option<&'static str> {
             .unwrap_or_else(|| startup_reason(&key, &prop("Value"), &prop("Command"), &prop("Target"))),
         "eventlogs" | "shadows" | "extensions" => crate::scan::traces::audit_reason(c),
         "events" => crate::scan::events::reason(it),
+        "srum" => crate::scan::srum::reason(it),
+        "shellbags" => crate::scan::shellbags::reason(it),
         "tasks" => script_reason(&prop("Actions")),
         "bits" => crate::scan::bits::reason(it),
         "devices" => crate::scan::devices::reason(it),

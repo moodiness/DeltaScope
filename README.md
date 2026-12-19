@@ -95,17 +95,52 @@ from a terminal.
     load, as the PC judged them: a snapshot can be checked on any other PC.
 - **Programs run**: the traces Windows keeps of the programs that ran. Prefetch (the last 8 run
   times and the number of runs, as administrator), BAM/DAM (the last run of each program per
-  account, as administrator), UserAssist (programs started from Explorer, per account) and the
-  compatibility cache (ShimCache: programs that were on the PC, which Windows does not say ran).
+  account, as administrator), UserAssist (programs started from Explorer, per account), the
+  compatibility cache (ShimCache) and, as administrator, Amcache, the inventory of programs Windows
+  keeps for its compatibility checks, with the SHA-1, product, publisher, version, size and link
+  date of each program and when Windows recorded it (recent versions of Windows 11 keep them in a
+  database next to Amcache.hve, `InventoryApplicationFile.db`, read too). ShimCache and Amcache
+  tell that a program was on the PC, not that it ran: a program only they list says so. Amcache
+  is kept open by Windows: it is copied with its logs into a temporary folder, read there, and the
+  copy deleted.
   A comparison shows the programs run since the first snapshot, and flags those run from a
   temporary folder or a place where programs do not belong, and tools attackers often use
   (mshta, certutil, bitsadmin, vssadmin, wbadmin, PsExec, ProcDump, Mimikatz, cmstp).
+- **Network use by program** (as administrator): how much each program sent and received over
+  the network, per day, for the last 30 days, with the accounts and the kind of network (Wi-Fi and
+  its name, Ethernet, mobile broadband, VPN), from the System Resource Usage Monitor (SRUM), which
+  Windows writes every hour in `System32\sru\SRUDB.dat`. Even a program long gone is still there.
+  The database is kept open by Windows: it is copied with its logs into a temporary folder, brought
+  up to date and read there, and the copy deleted (a few seconds). A comparison shows the new days
+  of each program, and flags a program that no longer exists, in a folder writable without
+  administrator rights, that sent 10 MB or more in a day, and a program in a temporary or download
+  folder that sent 100 MB or more. The live monitor does not watch it (it takes too long to read).
+- **Folders opened** (the ShellBags): every folder someone opened in Explorer or in an Open or Save
+  dialog, which Windows remembers to show it the same way next time, even after the folder was
+  deleted or its drive unplugged: folders of every drive, network shares, phones and cameras, and
+  the shell's own folders (This PC, Control Panel...), with when each was last opened when Windows
+  tells it, the account, and whether the folder is on a removable or network drive or no longer
+  exists. The current user's, and as administrator those of the other users signed in. A
+  comparison shows the folders opened for the first time, and flags folders of an administrative
+  share of another PC (C$, ADMIN$).
 - **Important events** of the event logs, the last 30 days: services installed, logs cleared,
-  scheduled tasks created, accounts created or added to powerful groups (Administrators, Backup
-  Operators, Remote Desktop Users...), Remote Desktop logons, failed logons (per day and account;
-  10 or more is flagged), Microsoft Defender detections, protections turned off and exclusions
-  added, and PowerShell scripts that show strong signs (AMSI bypass, Mimikatz, a download run at
-  once, code run in memory, hidden code). The Security log can only be read as administrator.
+  scheduled tasks created or changed, accounts created, changed, given a new password by another
+  account or added to powerful groups (Administrators, Backup Operators, Remote Desktop
+  Users...), Remote Desktop logons, logons with explicit credentials, failed logons (per day and
+  account; 10 or more is flagged), Microsoft Defender detections, protections turned off and
+  exclusions added, PowerShell scripts that show strong signs (AMSI bypass, Mimikatz, a download
+  run at once, code run in memory, hidden code), the audit policy changed (flagged when auditing is
+  turned off), the system time changed (flagged when a program other than the time service moved
+  it by 5 minutes or more), network shares accessed (per day, share and account; flagged for C$ or
+  ADMIN$ from another PC), the start type of services changed (flagged when Microsoft Defender, the
+  firewall, Security Center, the event log or Sysmon is disabled), and the processes created, with
+  their command line, when Windows audits them (Audit Process Creation; the newest 300, flagged
+  when they start a script host or an encoded or downloading PowerShell command). When Sysmon is
+  installed, what it saw: processes created and network connections (the newest 300 of each),
+  drivers loaded (flagged when unsigned), threads started in another process, the memory of lsass
+  read, WMI event filters and consumers, and process tampering (all flagged). Processes created,
+  network connections and the other frequent events are noise in comparisons unless flagged. The
+  Security and Sysmon logs can only be read as administrator.
 - **Timeline**: what happened on a PC day by day, from one snapshot: files created and modified,
   folders created, registry keys changed, programs run, important events, files opened, commands
   typed, devices plugged in and removed, and BITS transfers ("Timeline" in "Browse snapshot",
@@ -389,8 +424,12 @@ by an earlier version has no such notes for the DLLs: a comparison then leaves o
 only it lists, and says so.
 
 Only administrators can see which program made each change, list and make shadow copies, and read
-the Security event log and whether LSA protection runs. Programs run: the Prefetch files and BAM
-can only be read as administrator; UserAssist and the compatibility cache are read either way.
+the Security and Sysmon event logs and whether LSA protection runs. Programs run: the Prefetch
+files, BAM and Amcache can only be read as administrator; UserAssist and the compatibility cache
+are read either way. The network use by program (SRUM) can only be read as administrator, and the
+folders opened of other accounts too. Amcache.hve and SRUDB.dat are kept open by Windows: they are
+read through Windows when it shares them, otherwise straight from the disk (NTFS drives), into a
+temporary folder that is deleted afterwards; the originals are never written to.
 Windows writes no Prefetch files when the SysMain service is disabled, and no UserAssist entries
 when "Let Windows track app launches" is off: the snapshot says so.
 Network activity: as administrator every packet is counted and the names looked up are seen;

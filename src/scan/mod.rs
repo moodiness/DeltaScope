@@ -2,6 +2,7 @@
 //! own threads, and streamed to disk as they are read.
 
 pub mod accounts;
+pub mod amcache;
 pub mod autoruns;
 pub mod bits;
 pub mod cfb;
@@ -15,6 +16,7 @@ pub mod filters;
 pub mod hidden;
 pub mod important_events;
 pub mod jumplist;
+pub mod locked;
 pub mod memory;
 pub mod mft;
 pub mod policies;
@@ -22,7 +24,9 @@ pub mod protection;
 pub mod recent;
 pub mod registry;
 pub mod secpolicy;
+pub mod shellbags;
 pub mod shelllink;
+pub mod srum;
 pub mod system;
 pub mod traces;
 pub mod trust;
