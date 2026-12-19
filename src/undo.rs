@@ -618,6 +618,10 @@ impl Undo {
                 kind_lower(c.kind)
             )),
             "eventlogs" | "shadows" | "extensions" => self.manual.extend(crate::scan::traces::undo_note(c)),
+            "trust" => self.manual.extend(crate::scan::trust::undo_note(c)),
+            "filters" => self.manual.extend(crate::scan::filters::undo_note(c)),
+            "credentials" => self.manual.extend(crate::scan::credentials::undo_note(c)),
+            "wsl" => self.manual.extend(crate::scan::wsl::undo_note(c)),
             _ => {}
         }
     }

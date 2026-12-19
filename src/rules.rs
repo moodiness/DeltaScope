@@ -18,28 +18,33 @@ pub const CATEGORIES: &[(&str, &str)] = &[
     ("registry", "Registry"),
     ("programs", "Installed programs"),
     ("appx", "Store apps"),
+    ("wsl", "WSL distributions"),
     ("extensions", "Browser extensions"),
     ("updates", "Windows updates"),
     ("services", "Services"),
     ("drivers", "Drivers"),
     ("kernel", "Loaded kernel drivers"),
+    ("filters", "File system filters"),
     ("hidden", "Files hidden from Windows"),
     ("devices", "Devices"),
     ("startup", "Autostart entries"),
     ("tasks", "Scheduled tasks"),
     ("bits", "BITS jobs"),
     ("accounts", "Local accounts"),
+    ("credentials", "Saved credentials"),
     ("policies", "Group Policy"),
     ("secpolicy", "Security policy"),
     ("protection", "Security protections"),
     ("processes", "Running processes"),
     ("modules", "Loaded DLLs"),
+    ("memory", "Code in memory"),
     ("ports", "Open network ports"),
     ("firewall", "Firewall rules"),
     ("network", "Network settings"),
     ("env", "Environment variables"),
     ("hosts", "Hosts file"),
     ("certs", "Trusted certificates"),
+    ("trust", "Trust providers"),
     ("wmi", "WMI subscriptions"),
     ("defender", "Microsoft Defender exclusions"),
     ("eventlogs", "Event logs"),
@@ -72,6 +77,14 @@ const VOLATILE: &[(&str, &[&str])] = &[
     // Typed or opened again: the timeline shows it
     ("commands", &["Times", "Last typed"]),
     ("opened", &["Last opened", "Times opened", "Still there", "Seen by", "Pinned"]),
+    // A distribution's virtual disk changes whenever it runs
+    ("wsl", &["Disk size", "Disk modified"]),
+    // Volumes come and go (USB drives)
+    ("filters", &["Instances"]),
+    // Programs rewrite their saved tokens all the time
+    ("credentials", &["Last written"]),
+    // A new process, a few more pages: the program and the finding are what counts
+    ("memory", &["Process IDs", "Regions", "Size", "Addresses"]),
 ];
 
 /// Added to the failure program of a service when no failure action runs it.
@@ -946,6 +959,10 @@ pub fn audit_reason_on(c: &Change, disk: &Disk) -> Option<&'static str> {
         "wmi" => (!key.contains("scm event log")).then_some("WMI subscription (a stealthy persistence mechanism)"),
         "defender" => Some("Antivirus exclusion"),
         "hosts" => Some("Domain name redirection (hosts file)"),
+        "trust" => crate::scan::trust::audit_reason(it),
+        "filters" => crate::scan::filters::audit_reason(it, disk),
+        "memory" => crate::scan::memory::reason(it),
+        "wsl" => crate::scan::wsl::audit_reason(it),
         "accounts" => {
             let sid = prop("SID");
             let local = sid.starts_with("s-1-5-21-") && prop("Enabled") == "yes";

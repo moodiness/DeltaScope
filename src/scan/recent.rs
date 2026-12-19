@@ -57,7 +57,7 @@ const JUMP_LIST_APPS: &[(&str, &str)] = &[
 
 /// The categories read for the current account only without administrator rights, with the
 /// property that names the account of an item.
-const PER_ACCOUNT: &[(&str, &str)] = &[("bits", "Owner"), ("commands", ACCOUNT), ("opened", ACCOUNT)];
+const PER_ACCOUNT: &[(&str, &str)] = &[("bits", "Owner"), ("commands", ACCOUNT), ("opened", ACCOUNT), ("wsl", ACCOUNT)];
 
 /// The account this program runs as, named as `policies::account_name` names accounts.
 pub fn current_account() -> String {

@@ -64,6 +64,24 @@ from a terminal.
     service objects, Browser Helper Objects, Active Setup, per-user COM objects (COM hijacking),
     Winsock providers, print monitors, LSA and credential providers, Office add-ins, file type
     hijacks, debuggers, codecs, KnownDLLs and more, each with the module it loads and its signature.
+  - Where code hides from the other lists: the file system filters loaded (drivers that see every
+    file opened, read and written, with their altitude, instances and driver file; as
+    administrator), the trust providers and subject interface packages Windows calls to decide
+    whether a file is signed (replacing one makes unsigned files look signed, to Windows and to
+    DeltaScope), and, as administrator, the processes whose memory holds code that no file
+    explains: a program or DLL copied into memory rather than loaded from a file, a program
+    replaced in memory after it started (process hollowing), memory both writable and executable
+    in a program that does not compile code as it runs (.NET, Java, browsers and Electron apps are
+    left out). A signed program that loads DLLs of its own from memory by design (WireGuard), or
+    that holds 64 KB or less of writable and executable memory (its own hooks), is shown but not
+    as a point of interest. Only the first kilobyte of a region is read, to recognize a program's
+    header, and the whole look is stopped after 20 s. The saved credentials of Credential Manager
+    (target, type, user name, how long they are kept, when last written; never the password). The
+    WSL distributions of each account (version, folder, state, default user, virtual disk) and,
+    with the option "Read the files of WSL distributions (starts them)" (off by default,
+    `--wsl-files`), the files where Linux starts programs in the current account's distributions:
+    cron jobs, systemd units, init scripts, the scripts run at sign-in, ld.so.preload, accounts,
+    sudo rules and the SSH keys allowed to sign in, each with its size, date and SHA-256.
   - What was done on the PC: the commands typed in PowerShell and in the Run box, and the files
     opened recently (Office, the Recent items of Explorer, the jump lists of the taskbar and the
     Start menu), with the drive each file was on (a removable drive by its label and serial
@@ -225,12 +243,17 @@ from a terminal.
   (a way to hide one), programs run when a service fails, service DLLs in folders anyone can write
   to, Group Policy scripts, passwords stored with reversible encryption, powerful rights granted to
   every user or directly to a user account, User Account Control turned off, LM or NTLMv1
-  authentication, anonymous access to accounts, shares and named pipes...
+  authentication, anonymous access to accounts, shares and named pipes, file system filters whose
+  driver is missing, unsigned or of an unknown service, trust providers outside Windows' own folders or
+  not signed by Microsoft, code in memory that no file explains, a library preloaded into every program
+  of a WSL distribution...
 - **Live monitor**: the same, as it happens. File changes on every drive (shown about 0.3 s after
   they happen; a file saved three times in a row shows "changed 3 times"), registry keys and values
   (about 0.15 s), processes, services, drivers, kernel drivers and ports (checked every 2 s), and
   the other system items, such as DLLs, tasks, autostart entries and local accounts, every 15 s
-  (less often when reading them takes long). Files and programs are watched at once; the registry
+  (less often when reading them takes long; reading the code in memory of every process took
+  0.1 s on GitHub's test machines; the files of WSL distributions are only read by snapshots,
+  never by the monitor). Files and programs are watched at once; the registry
   needs a few seconds to read its starting point (about 4 s for 420,000 keys): from its second
   start, it takes the plan of its watches from the last one instead of counting every key again.
   With nothing changing it uses no CPU. A hive that Windows unloads and loads again (a user signing
@@ -258,10 +281,14 @@ from a terminal.
   COM object or file type taken over, contents changed without changing the size and date, a known
   vulnerable driver, a program run from a temporary folder, a log cleared, a service installed
   that runs a script, Defender turned off or given an exclusion, a Remote Desktop logon, many
-  failed logons, a creation date set back, a name that hides its extension, a boot program added
-  or changed in the EFI system partition (Windows updates change `bootmgfw.efi` too: its digital
-  signature tells which), write access given to every user on a program, a folder of Windows or
-  of an installed program, or a sensitive registry key...
+  failed logons, a new file system filter or a changed altitude, a trust provider changed or
+  outside Windows' own folders, code that appears in a process's memory without a file, a new
+  saved Remote Desktop or Windows credential, a new WSL distribution or one that now starts as
+  root, a new or changed cron job, systemd unit, startup script or SSH key in one, a creation date
+  set back, a name that hides its extension, a boot program added or changed in the EFI system
+  partition (Windows updates change `bootmgfw.efi` too: its digital signature tells which), write
+  access given to every user on a program, a folder of Windows or of an installed program, or a
+  sensitive registry key...
 - **Digital signatures** of new and modified executables, DLLs and drivers (embedded signatures
   and Windows catalogs, offline), with publisher, version, SHA-256 and the address a file was
   downloaded from.
@@ -302,6 +329,7 @@ DeltaScope-cli monitor --log changes.csv
 DeltaScope-cli monitor --program setup.exe --program msiexec.exe
 DeltaScope-cli record "C:\Downloads\setup.exe"
 DeltaScope-cli snap "Before cleanup" --shadow-copy
+DeltaScope-cli snap "With WSL" --wsl-files
 DeltaScope-cli update-driver-list
 DeltaScope-cli check-update
 DeltaScope-cli help
@@ -374,6 +402,15 @@ administrator rights, a process that lives less than half a second can be missed
 lines of other accounts' processes cannot be read. The files opened and the BITS jobs of other
 accounts are read as administrator only. Windows keeps no Recent items when "Show recently opened
 items in Start, Jump Lists and File Explorer" is off: the snapshot says so.
+
+File system filters and code in memory can only be read as administrator: a comparison with a
+snapshot taken without administrator rights leaves them out, and says so. Saved credentials are
+those of the account DeltaScope runs as (Windows gives each account only its own): two snapshots
+taken by different accounts do not compare them. The WSL distributions of the other accounts are
+read as administrator, while those accounts are signed in, and their files are never read (WSL
+shares only the current account's distributions). A file the distribution does not let Windows
+read is listed with "(could not be read)". When only one of two snapshots read the files of a
+distribution, they are not compared. Trust providers are read either way.
 
 ## Bringing files back and copies
 

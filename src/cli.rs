@@ -29,6 +29,8 @@ Usage:
                             with the drives of the settings)
       --shadow-copy         Also keep a shadow copy of the drive, to bring deleted and changed files
                             back from (admin only; deleted with the snapshot)
+      --wsl-files           Also read the files where the WSL distributions start programs (cron,
+                            systemd, startup scripts, SSH keys...); this starts the distributions
       --out <folder>        Where to save the snapshot (default: the Snapshots folder)
   DeltaScope-cli compare <before> <after> [options]
       <before> <after>      Snapshot files, or "latest", "previous", or "now" (the current state)
@@ -82,7 +84,8 @@ Usage:
                                                     another snapshot and shows what changed. As
                                                     administrator, each change names the program that
                                                     made it, and other programs' changes are noise.
-      --root, --no-files, --no-registry, --no-system, --no-mft, --no-efi, --out    As for snap
+      --root, --no-files, --no-registry, --no-system, --no-mft, --no-efi, --wsl-files, --out
+                                                    As for snap
       --html, --csv, --json, --undo, --include-noise, --verbose, --filter, --no-signatures    As for compare
       --program, --hide-program    As for monitor
   DeltaScope-cli check [<snapshot>] [options]       Security check of the PC as it is now, or of a snapshot
@@ -353,6 +356,7 @@ fn snapshot_options(a: &mut Args, s: &Settings) -> Result<ScanOptions, Fail> {
         say("Note: no shadow copy is made without administrator rights.");
         o.shadow_copy = false;
     }
+    o.wsl_files = (a.flag("--wsl-files") || s.wsl_files) && o.system;
     o.output_dir = a.value("--out")?.unwrap_or_else(settings::snapshot_dir);
     o.exclude.push(o.output_dir.clone());
     Ok(o)
@@ -477,6 +481,7 @@ fn compare_cmd(a: &mut Args) -> Result<(), Fail> {
             reg_roots: h.reg_roots.clone(),
             system: h.has_system,
             prefer_mft: s.prefer_mft,
+            wsl_files: s.wsl_files,
             output_dir: dir.clone(),
             ..Default::default()
         };
@@ -515,6 +520,7 @@ fn split_record_args(args: &[String]) -> (Vec<String>, Option<String>, Vec<Strin
         "--no-mft",
         "--no-efi",
         "--shadow-copy",
+        "--wsl-files",
         "--include-noise",
         "--verbose",
         "--no-signatures",

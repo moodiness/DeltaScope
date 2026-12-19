@@ -5,14 +5,17 @@ pub mod accounts;
 pub mod autoruns;
 pub mod bits;
 pub mod cfb;
+pub mod credentials;
 pub mod devices;
 pub mod events;
 pub mod exec_traces;
 pub mod executed;
 pub mod files;
+pub mod filters;
 pub mod hidden;
 pub mod important_events;
 pub mod jumplist;
+pub mod memory;
 pub mod mft;
 pub mod policies;
 pub mod protection;
@@ -22,6 +25,8 @@ pub mod secpolicy;
 pub mod shelllink;
 pub mod system;
 pub mod traces;
+pub mod trust;
+pub mod wsl;
 
 use std::fs;
 use std::sync::atomic::Ordering;
@@ -53,6 +58,8 @@ pub struct ScanOptions {
     /// Also make a shadow copy of each scanned drive (administrators only), to bring deleted and
     /// changed files back from.
     pub shadow_copy: bool,
+    /// Also read the persistence files of the WSL distributions (starts them).
+    pub wsl_files: bool,
 }
 
 impl Default for ScanOptions {
@@ -68,6 +75,7 @@ impl Default for ScanOptions {
             output_dir: String::new(),
             output_file: None,
             shadow_copy: false,
+            wsl_files: false,
         }
     }
 }
@@ -310,7 +318,7 @@ pub fn take_snapshot(o: &ScanOptions, p: &ScanProgress) -> Result<String, String
         // System items
         let hs = s.spawn(|| -> Result<Part, String> {
             let mut w = SectionWriter::create(&parts[2]).map_err(|e| fail(e, p))?;
-            let mut items: Vec<SysItem> = if o.system { system::scan_system(p) } else { Vec::new() };
+            let mut items: Vec<SysItem> = if o.system { wsl::with_files(o.wsl_files, || system::scan_system(p)) } else { Vec::new() };
             items.sort_by(|a, b| {
                 rules::index_of(&a.category).cmp(&rules::index_of(&b.category)).then_with(|| path_cmp(&a.key, &b.key))
             });

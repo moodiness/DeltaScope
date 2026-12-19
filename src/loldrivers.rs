@@ -750,7 +750,7 @@ fn driver_files(c: &Change) -> Vec<String> {
     match c.category.as_str() {
         "files" if c.is_dir => c.executables.iter().filter(|f| is_sys(f)).cloned().collect(),
         "files" if is_sys(&c.path) => vec![c.path.clone()],
-        "drivers" | "kernel" => crate::compare::item_program(c).into_iter().collect(),
+        "drivers" | "kernel" | "filters" => crate::compare::item_program(c).into_iter().collect(),
         "services" => crate::compare::item_program(c).filter(|f| is_sys(f)).into_iter().collect(),
         _ => Vec::new(),
     }

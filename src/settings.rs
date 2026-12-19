@@ -104,6 +104,8 @@ pub struct Settings {
     pub live_network: bool,
     /// Make a shadow copy of the drives with each snapshot (administrators only).
     pub shadow_copies: bool,
+    /// Snapshots read the persistence files of the WSL distributions (which starts them).
+    pub wsl_files: bool,
     /// Live monitor: keep copies of new files.
     pub vault_added: bool,
     /// Live monitor: files kept each time they appear or change (patterns).
@@ -135,6 +137,7 @@ impl Default for Settings {
             live_system: true,
             live_network: true,
             shadow_copies: false,
+            wsl_files: false,
             vault_added: true,
             vault_patterns: Vec::new(),
             bg_notify: true,
@@ -177,6 +180,7 @@ impl Settings {
                 "live_system" => s.live_system = b,
                 "live_network" => s.live_network = b,
                 "shadow_copies" => s.shadow_copies = b,
+                "wsl_files" => s.wsl_files = b,
                 "vault_added" => s.vault_added = b,
                 "vault_pattern" => s.vault_patterns.push(v.to_string()),
                 "bg_notify" => s.bg_notify = b,
@@ -223,6 +227,7 @@ impl Settings {
             b(self.live_network)
         ));
         t.push_str(&format!("shadow_copies={}\r\nvault_added={}\r\n", b(self.shadow_copies), b(self.vault_added)));
+        t.push_str(&format!("wsl_files={}\r\n", b(self.wsl_files)));
         t.push_str(&format!("bg_notify={}\r\nbg_snapshots={}\r\n", b(self.bg_notify), b(self.bg_snapshots)));
         if let Some(check) = self.update_check {
             t.push_str(&format!("update_check={}\r\nupdate_checked={}\r\nupdate_latest={}\r\n", b(check), self.update_checked, self.update_latest));

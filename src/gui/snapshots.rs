@@ -185,10 +185,14 @@ fn new_snapshot(app: &mut App, ui: &mut egui::Ui) {
         ui.checkbox(&mut s.system, RichText::new("System").strong());
         ui.label(
             RichText::new(
-                "Services with every detail (DLL, recovery, triggers, permissions), drivers and the drivers loaded in the kernel, scheduled tasks, autostart entries, local accounts and groups, Group Policy, the security policy (never a password), running processes and their DLLs, open ports, firewall rules, certificates, installed programs and apps, WMI subscriptions, antivirus exclusions, hosts file, environment.",
+                "Services with every detail (DLL, recovery, triggers, permissions), drivers and the drivers loaded in the kernel, file system filters, scheduled tasks, autostart entries, local accounts and groups, saved credentials (never a password), Group Policy, the security policy, running processes, their DLLs and the code in their memory, open ports, firewall rules, certificates and trust providers, installed programs, apps and WSL distributions, WMI subscriptions, antivirus exclusions, hosts file, environment, programs run, network use by program, folders opened.",
             )
             .small()
             .weak(),
+        );
+        ui.add_space(4.0);
+        ui.add_enabled(s.system, egui::Checkbox::new(&mut s.wsl_files, "Read the files of WSL distributions (starts them)")).on_hover_text(
+            "The places where Linux starts programs, in each WSL distribution of this account: cron jobs, systemd units, startup scripts, the scripts run at sign-in, ld.so.preload, sudo rules and the SSH keys allowed to sign in. Reading them starts the distributions that are not running.",
         );
     });
     ui.add_space(6.0);
@@ -227,6 +231,7 @@ fn new_snapshot(app: &mut App, ui: &mut egui::Ui) {
             output_dir: settings::snapshot_dir(),
             output_file: None,
             shadow_copy: s.shadow_copies && win::is_admin(),
+            wsl_files: s.wsl_files,
         };
         t.name.clear();
         s.save();
@@ -279,6 +284,7 @@ fn new_snapshot(app: &mut App, ui: &mut egui::Ui) {
                     output_dir: settings::snapshot_dir(),
                     output_file: None,
                     shadow_copy: s.shadow_copies && win::is_admin(),
+                    wsl_files: s.wsl_files,
                     ..Default::default()
                 },
                 check_signatures: sig,
@@ -521,6 +527,7 @@ fn saved(app: &mut App, ui: &mut egui::Ui) {
     }
     let sig = app.settings.signatures;
     let mft = app.settings.prefer_mft;
+    let wsl_files = app.settings.wsl_files;
     if compare_files {
         let pick = |title: &str| {
             rfd::FileDialog::new()
@@ -559,6 +566,7 @@ fn saved(app: &mut App, ui: &mut egui::Ui) {
                     output_dir: settings::snapshot_dir(),
                     output_file: Some(tmp.to_string_lossy().to_string()),
                     shadow_copy: false,
+                    wsl_files,
                 };
                 let now = scan::take_snapshot(&o, p)?;
                 let r = compare::run(&a, &now, p, sig);

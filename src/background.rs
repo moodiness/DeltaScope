@@ -447,6 +447,7 @@ impl State {
             output_dir: settings::snapshot_dir(),
             output_file: None,
             shadow_copy: false,
+            wsl_files: s.wsl_files,
         };
         self.snapshot = std::thread::Builder::new()
             .name("daily snapshot".into())

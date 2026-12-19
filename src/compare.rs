@@ -294,6 +294,28 @@ pub fn run(path_a: &str, path_b: &str, p: &ScanProgress, check_signatures: bool)
                 accounts.iter().map(|l| rules::in_sentence(l)).collect::<Vec<_>>().join(", ")
             ));
         }
+        for (category, what) in [("filters", "File system filters"), ("memory", "Code in memory")] {
+            if drop_unread_category(category, &mut sa, &mut sb) {
+                res.warnings.push(format!(
+                    "{} can only be read as administrator, and only one of the two snapshots could: they are not compared.",
+                    what
+                ));
+            }
+        }
+        let distributions = crate::scan::wsl::drop_unread_files(&mut sa, &mut sb);
+        if !distributions.is_empty() {
+            res.warnings.push(format!(
+                "Only one of the two snapshots read the files of the WSL distribution{} {} (option \"Read the files of WSL distributions\"): they are not compared.",
+                if distributions.len() > 1 { "s" } else { "" },
+                distributions.join(", ")
+            ));
+        }
+        if crate::scan::credentials::drop_other_account(&res.a.user, &res.b.user, &mut sa, &mut sb) {
+            res.warnings.push(
+                "The two snapshots were taken by different accounts, and each one reads only the saved credentials of its own: they are not compared."
+                    .into(),
+            );
+        }
         let traces = crate::scan::executed::drop_unread(&mut sa, &mut sb);
         if !traces.is_empty() {
             res.warnings.push(format!(
@@ -1753,6 +1775,11 @@ pub fn sys_change(it: &SysItem, kind: ChangeKind) -> Change {
         "hidden" => &["Type", "Size", "Created"],
         "opened" => &[crate::scan::recent::LAST_OPENED, crate::scan::recent::OPENED_WITH, crate::scan::recent::SEEN_BY],
         "events" => &["Program", "Threat", "Path", "Account", "Member", "Failed logons", "From", "Script", "Definition", "After", "By"],
+        "trust" => &[crate::scan::trust::DLL, crate::scan::trust::FUNCTION, crate::scan::trust::FOR],
+        "filters" => &[crate::scan::filters::ALTITUDE, crate::scan::filters::DRIVER, "Frame"],
+        "credentials" => &[crate::scan::credentials::USER, crate::scan::credentials::TYPE, crate::scan::credentials::PERSISTENCE],
+        "memory" => &[crate::scan::memory::DETAIL, crate::scan::memory::PROCESS_IDS, crate::scan::memory::SIZE],
+        "wsl" => &["Version", "Folder", crate::scan::wsl::KIND, crate::scan::wsl::SIZE, crate::scan::wsl::MODIFIED, crate::scan::wsl::LINK],
         _ => &[],
     };
     ch.summary = first
@@ -1777,6 +1804,7 @@ pub fn sys_change(it: &SysItem, kind: ChangeKind) -> Change {
 
 /// Marks noise and points of interest, and writes the summaries of grouped changes.
 pub fn classify(changes: &mut [Change]) {
+    let new_distributions = crate::scan::wsl::added_distributions(changes);
     changes.par_iter_mut().for_each(|c| match c.category.as_str() {
         "files" => {
             // Moved: noise only when it stayed in places that are noise
@@ -1814,6 +1842,18 @@ pub fn classify(changes: &mut [Change]) {
                 c.add_reason(r);
             }
         }
+        "trust" | "filters" | "credentials" | "memory" | "wsl" => {
+            let r = match c.category.as_str() {
+                "trust" => crate::scan::trust::change_reason(c),
+                "filters" => crate::scan::filters::change_reason(c),
+                "credentials" => crate::scan::credentials::change_reason(c),
+                "memory" => crate::scan::memory::change_reason(c),
+                _ => crate::scan::wsl::change_reason(c, &new_distributions),
+            };
+            if let Some(r) = r {
+                c.add_reason(r);
+            }
+        }
         _ => {
             if let Some(r) = rules::system_sensitivity(c) {
                 c.add_reason(r);
@@ -1834,6 +1874,10 @@ pub fn item_program(c: &Change) -> Option<String> {
         "kernel" | "processes" | "modules" => {
             let p = it.get("Path").map(|s| s.to_string()).unwrap_or_else(|| it.key.clone());
             (p.len() > 3 && p.as_bytes().get(1) == Some(&b':')).then_some(p)
+        }
+        "trust" | "filters" => {
+            let p = it.get(if c.category == "trust" { crate::scan::trust::DLL } else { crate::scan::filters::DRIVER })?;
+            (p.len() > 3 && p.as_bytes().get(1) == Some(&b':')).then(|| p.to_string())
         }
         _ => None,
     }
@@ -1995,6 +2039,9 @@ fn check_signatures_with(changes: &mut [Change], p: &ScanProgress, with_facts: b
             Job::Program(exe) => {
                 let Some(r) = results.get(&exe.to_lowercase()) else { continue };
                 if r.sig.text == "File not found" {
+                    if c.category == "filters" {
+                        c.add_reason("The driver file of this file system filter no longer exists");
+                    }
                     continue;
                 }
                 c.signer = format!("{}: {}", path_file_name(&exe), r.sig.text);
@@ -2002,7 +2049,7 @@ fn check_signatures_with(changes: &mut [Change], p: &ScanProgress, with_facts: b
                     c.info.push(("Program".into(), exe.clone()));
                 }
                 c.info.extend(r.facts.iter().cloned());
-                let strict = matches!(c.category.as_str(), "services" | "drivers" | "kernel" | "startup" | "tasks");
+                let strict = matches!(c.category.as_str(), "services" | "drivers" | "kernel" | "startup" | "tasks" | "filters" | "trust");
                 if r.sig.signed && !r.sig.valid {
                     c.add_reason(match (r.sig.untrusted, strict) {
                         (true, true) => "The program it starts is signed with a certificate this PC does not trust",
@@ -2015,8 +2062,12 @@ fn check_signatures_with(changes: &mut [Change], p: &ScanProgress, with_facts: b
                         "kernel" => "Unsigned driver loaded into the kernel",
                         "processes" => "Unsigned program",
                         "modules" => "Unsigned DLL",
+                        "filters" => "Unsigned driver of a file system filter",
+                        "trust" => "The DLL that Windows calls to check signatures is not signed",
                         _ => "The program it starts is not signed",
                     });
+                } else if c.category == "trust" && r.sig.valid && !crate::scan::trust::signed_by_microsoft(&r.sig.signer) {
+                    c.add_reason("The DLL that Windows calls to check signatures is not signed by Microsoft");
                 }
             }
         }

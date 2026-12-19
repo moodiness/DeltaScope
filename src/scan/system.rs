@@ -162,6 +162,11 @@ pub fn scan_categories(categories: &[&str], progress: &ScanProgress) -> Vec<SysI
             "extensions" => |col| super::traces::browser_extensions().into_iter().for_each(|it| col.push(it)),
             "executed" => |col| super::executed::programs_run().into_iter().for_each(|it| col.push(it)),
             "events" => |col| super::events::important_events().into_iter().for_each(|it| col.push(it)),
+            "wsl" => |col| super::wsl::items().into_iter().for_each(|it| col.push(it)),
+            "filters" => |col| super::filters::items().into_iter().for_each(|it| col.push(it)),
+            "credentials" => |col| super::credentials::items().into_iter().for_each(|it| col.push(it)),
+            "memory" => |col| super::memory::items().into_iter().for_each(|it| col.push(it)),
+            "trust" => |col| super::trust::items().into_iter().for_each(|it| col.push(it)),
             _ => continue,
         };
         if progress.cancelled() {
@@ -379,13 +384,13 @@ fn system_drive() -> &'static str {
 }
 
 /// Converts native paths ("\Device\HarddiskVolume3\...", "\SystemRoot\...", "\??\C:\...") to Win32 paths.
-struct DeviceMap {
+pub(super) struct DeviceMap {
     /// ("\Device\HarddiskVolume3", "C:"), longest device name first.
     devices: Vec<(String, String)>,
 }
 
 impl DeviceMap {
-    fn new() -> DeviceMap {
+    pub(super) fn new() -> DeviceMap {
         let mut devices = Vec::new();
         let mask = unsafe { GetLogicalDrives() };
         let mut buf = vec![0u16; 1024];
@@ -407,7 +412,7 @@ impl DeviceMap {
         DeviceMap { devices }
     }
 
-    fn to_win32(&self, path: &str) -> String {
+    pub(super) fn to_win32(&self, path: &str) -> String {
         let p = path.trim();
         if let Some(r) = strip_prefix_ci(p, r"\SystemRoot\") {
             return format!(r"{}\{}", windows_dir(), r);
