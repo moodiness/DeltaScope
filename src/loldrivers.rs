@@ -13,7 +13,6 @@
 //! - Each file is hashed once: the hashes are cached by path, size and time.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::ffi::c_void;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex, RwLock};
@@ -22,8 +21,9 @@ use std::time::SystemTime;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
+use crate::json::{Json, JsonResult};
 use crate::model::{path_file_name, Change, ChangeKind, ScanProgress};
-use crate::{settings, text};
+use crate::{net, settings, text};
 
 /// The list built into DeltaScope (format: see `write_list`).
 const BUILT_IN: &[u8] = include_bytes!("../assets/loldrivers.txt");
@@ -297,219 +297,6 @@ fn load() -> DriverList {
 // drivers.json
 // ---------------------------------------------------------------------------------------------
 
-/// A small pull parser: it reads the few fields needed and skips the rest (most of the 36 MB)
-/// without building it. Skipping is iterative, so deep nesting cannot overflow the stack.
-struct Json<'a> {
-    s: &'a str,
-    b: &'a [u8],
-    i: usize,
-}
-
-type JsonResult<T> = Result<T, String>;
-
-impl<'a> Json<'a> {
-    fn new(s: &'a str) -> Json<'a> {
-        let s = s.strip_prefix('\u{feff}').unwrap_or(s);
-        Json { s, b: s.as_bytes(), i: 0 }
-    }
-
-    fn err<T>(&self, what: &str) -> JsonResult<T> {
-        Err(format!("drivers.json is not valid: {} at byte {}", what, self.i))
-    }
-
-    fn peek(&mut self) -> Option<u8> {
-        while let Some(c) = self.b.get(self.i) {
-            if !matches!(c, b' ' | b'\t' | b'\r' | b'\n') {
-                return Some(*c);
-            }
-            self.i += 1;
-        }
-        None
-    }
-
-    fn eat(&mut self, c: u8) -> JsonResult<()> {
-        if self.peek() == Some(c) {
-            self.i += 1;
-            Ok(())
-        } else {
-            self.err(&format!("'{}' expected", c as char))
-        }
-    }
-
-    fn hex4(&mut self) -> JsonResult<u32> {
-        let v = self.s.get(self.i..self.i + 4).filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit())).and_then(|h| u32::from_str_radix(h, 16).ok());
-        match v {
-            Some(v) => {
-                self.i += 4;
-                Ok(v)
-            }
-            None => self.err("invalid \\u escape"),
-        }
-    }
-
-    fn string(&mut self) -> JsonResult<String> {
-        self.eat(b'"')?;
-        let mut out = String::new();
-        let mut start = self.i;
-        loop {
-            match self.b.get(self.i) {
-                None => return self.err("unterminated string"),
-                Some(b'"') => {
-                    out.push_str(&self.s[start..self.i]);
-                    self.i += 1;
-                    return Ok(out);
-                }
-                Some(b'\\') => {
-                    out.push_str(&self.s[start..self.i]);
-                    let Some(&e) = self.b.get(self.i + 1) else { return self.err("unterminated string") };
-                    self.i += 2;
-                    match e {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{8}'),
-                        b'f' => out.push('\u{c}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let mut cp = self.hex4()?;
-                            if (0xD800..0xDC00).contains(&cp) && self.s[self.i..].starts_with("\\u") {
-                                let back = self.i;
-                                self.i += 2;
-                                let low = self.hex4()?;
-                                if (0xDC00..0xE000).contains(&low) {
-                                    cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
-                                } else {
-                                    self.i = back;
-                                }
-                            }
-                            out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                        }
-                        _ => return self.err("invalid escape"),
-                    }
-                    start = self.i;
-                }
-                Some(c) if *c < 0x20 => return self.err("control character in a string"),
-                Some(_) => self.i += 1,
-            }
-        }
-    }
-
-    /// Skips one value of any kind.
-    fn skip(&mut self) -> JsonResult<()> {
-        let mut open: Vec<u8> = Vec::new();
-        loop {
-            match self.peek() {
-                None => return self.err("unexpected end"),
-                Some(b'"') => {
-                    self.i += 1;
-                    loop {
-                        match self.b.get(self.i) {
-                            None => return self.err("unterminated string"),
-                            Some(b'"') => break,
-                            Some(b'\\') => self.i += 2,
-                            Some(_) => self.i += 1,
-                        }
-                    }
-                    self.i += 1;
-                }
-                Some(b'{') => {
-                    open.push(b'}');
-                    self.i += 1;
-                    continue;
-                }
-                Some(b'[') => {
-                    open.push(b']');
-                    self.i += 1;
-                    continue;
-                }
-                Some(c @ (b'}' | b']')) => {
-                    if open.pop() != Some(c) {
-                        return self.err("unbalanced brackets");
-                    }
-                    self.i += 1;
-                }
-                Some(b',' | b':') if !open.is_empty() => {
-                    self.i += 1;
-                    continue;
-                }
-                Some(c) if c == b'-' || c.is_ascii_alphanumeric() => {
-                    while self.b.get(self.i).is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'+' | b'.')) {
-                        self.i += 1;
-                    }
-                }
-                Some(_) => return self.err("unexpected character"),
-            }
-            if open.is_empty() {
-                return Ok(());
-            }
-        }
-    }
-
-    /// The value if it is a string; any other value is skipped.
-    fn opt_string(&mut self) -> JsonResult<Option<String>> {
-        if self.peek() == Some(b'"') {
-            self.string().map(Some)
-        } else {
-            self.skip().map(|_| None)
-        }
-    }
-
-    /// Calls `f` for each element of an array (`f` consumes it). False, and the value skipped,
-    /// when it is not an array.
-    fn array(&mut self, mut f: impl FnMut(&mut Self) -> JsonResult<()>) -> JsonResult<bool> {
-        if self.peek() != Some(b'[') {
-            return self.skip().map(|_| false);
-        }
-        self.i += 1;
-        if self.peek() == Some(b']') {
-            self.i += 1;
-            return Ok(true);
-        }
-        loop {
-            f(self)?;
-            match self.peek() {
-                Some(b',') => self.i += 1,
-                Some(b']') => {
-                    self.i += 1;
-                    return Ok(true);
-                }
-                _ => return self.err("',' or ']' expected"),
-            }
-        }
-    }
-
-    /// Calls `f` for each member of an object, with its key (`f` consumes the value). False,
-    /// and the value skipped, when it is not an object.
-    fn object(&mut self, mut f: impl FnMut(&mut Self, &str) -> JsonResult<()>) -> JsonResult<bool> {
-        if self.peek() != Some(b'{') {
-            return self.skip().map(|_| false);
-        }
-        self.i += 1;
-        if self.peek() == Some(b'}') {
-            self.i += 1;
-            return Ok(true);
-        }
-        loop {
-            if self.peek() != Some(b'"') {
-                return self.err("key expected");
-            }
-            let key = self.string()?;
-            self.eat(b':')?;
-            f(self, &key)?;
-            match self.peek() {
-                Some(b',') => self.i += 1,
-                Some(b'}') => {
-                    self.i += 1;
-                    return Ok(true);
-                }
-                _ => return self.err("',' or '}' expected"),
-            }
-        }
-    }
-}
-
 /// The fields of drivers.json that are used. A repeated key replaces the earlier value.
 #[derive(Default)]
 struct RawDriver {
@@ -555,8 +342,9 @@ fn read_sample(p: &mut Json, key: &str, s: &mut RawSample) -> JsonResult<()> {
     Ok(())
 }
 
+/// Reads drivers.json (most of its 36 MB is skipped).
 fn read_feed(text: &str) -> JsonResult<Vec<RawDriver>> {
-    let mut p = Json::new(text);
+    let mut p = Json::new(text, "drivers.json");
     let mut out = Vec::new();
     let is_list = p.array(|p| {
         let mut d = RawDriver::default();
@@ -769,140 +557,23 @@ pub fn update(from: Option<&str>, p: &ScanProgress) -> Result<String, String> {
     Ok(msg)
 }
 
-/// WinHTTP, declared here (the windows-sys features of the project do not include it).
-mod winhttp {
-    use std::ffi::c_void;
-    windows_targets::link!("winhttp.dll" "system" fn WinHttpOpen(agent: *const u16, access_type: u32, proxy: *const u16, bypass: *const u16, flags: u32) -> *mut c_void);
-    windows_targets::link!("winhttp.dll" "system" fn WinHttpConnect(session: *mut c_void, server: *const u16, port: u16, reserved: u32) -> *mut c_void);
-    windows_targets::link!("winhttp.dll" "system" fn WinHttpOpenRequest(connect: *mut c_void, verb: *const u16, object: *const u16, version: *const u16, referrer: *const u16, accept_types: *const *const u16, flags: u32) -> *mut c_void);
-    windows_targets::link!("winhttp.dll" "system" fn WinHttpSetOption(handle: *mut c_void, option: u32, buffer: *const c_void, length: u32) -> i32);
-    windows_targets::link!("winhttp.dll" "system" fn WinHttpSetTimeouts(handle: *mut c_void, resolve: i32, connect: i32, send: i32, receive: i32) -> i32);
-    windows_targets::link!("winhttp.dll" "system" fn WinHttpSendRequest(request: *mut c_void, headers: *const u16, headers_length: u32, optional: *const c_void, optional_length: u32, total_length: u32, context: usize) -> i32);
-    windows_targets::link!("winhttp.dll" "system" fn WinHttpReceiveResponse(request: *mut c_void, reserved: *mut c_void) -> i32);
-    windows_targets::link!("winhttp.dll" "system" fn WinHttpQueryHeaders(request: *mut c_void, info_level: u32, name: *const u16, buffer: *mut c_void, length: *mut u32, index: *mut u32) -> i32);
-    windows_targets::link!("winhttp.dll" "system" fn WinHttpQueryDataAvailable(request: *mut c_void, available: *mut u32) -> i32);
-    windows_targets::link!("winhttp.dll" "system" fn WinHttpReadData(request: *mut c_void, buffer: *mut c_void, to_read: u32, read: *mut u32) -> i32);
-    windows_targets::link!("winhttp.dll" "system" fn WinHttpCloseHandle(handle: *mut c_void) -> i32);
-
-    pub const ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
-    pub const ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
-    pub const FLAG_SECURE: u32 = 0x0080_0000;
-    pub const OPTION_REDIRECT_POLICY: u32 = 88;
-    pub const REDIRECT_POLICY_NEVER: u32 = 0;
-    pub const OPTION_DECOMPRESSION: u32 = 118;
-    pub const DECOMPRESSION_GZIP_DEFLATE: u32 = 1 | 2;
-    pub const QUERY_STATUS_CODE: u32 = 19;
-    pub const QUERY_LAST_MODIFIED: u32 = 11;
-    pub const QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
-    pub const QUERY_FLAG_SYSTEMTIME: u32 = 0x4000_0000;
-}
-
-/// A WinHTTP handle, closed when dropped.
-struct Internet(*mut c_void);
-
-impl Drop for Internet {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                winhttp::WinHttpCloseHandle(self.0);
-            }
-        }
-    }
-}
-
-fn http_error(what: &str) -> String {
-    let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-    let why = match code {
-        12002 => "the server did not answer in time".to_string(),
-        12007 => "the server name could not be resolved: is the PC connected to the Internet?".to_string(),
-        12029 => "the connection to the server failed".to_string(),
-        12030 => "the connection was closed".to_string(),
-        12037 | 12038 | 12044 | 12045 | 12169 | 12175 => "the secure connection could not be established (certificate or TLS problem)".to_string(),
-        _ => format!("WinHTTP error {}", code),
-    };
-    format!("Cannot download the list from {}: {} ({}).", FEED_HOST, why, what)
-}
-
-fn set_option(h: *mut c_void, option: u32, value: u32) -> bool {
-    unsafe { winhttp::WinHttpSetOption(h, option, &value as *const u32 as *const c_void, 4) != 0 }
-}
-
-/// Downloads drivers.json over HTTPS (WinHTTP: the system proxy settings apply, the server
-/// certificate is checked, redirections are refused). Returns it with the date it was published.
+/// Downloads drivers.json over HTTPS (`net::get`). Returns it with the date it was published.
 fn download(p: &ScanProgress) -> Result<(Vec<u8>, Option<String>), String> {
-    use winhttp::*;
     p.set_phase(&format!("Downloading the list from {}…", FEED_HOST));
-    let agent = crate::win::wide(&format!("DeltaScope/{}", env!("CARGO_PKG_VERSION")));
-    let host = crate::win::wide(FEED_HOST);
-    let path = crate::win::wide(FEED_PATH);
-    let verb = crate::win::wide("GET");
-    let none = std::ptr::null::<u16>;
-    unsafe {
-        let mut session = Internet(WinHttpOpen(agent.as_ptr(), ACCESS_TYPE_AUTOMATIC_PROXY, none(), none(), 0));
-        if session.0.is_null() {
-            // Before Windows 8.1
-            session = Internet(WinHttpOpen(agent.as_ptr(), ACCESS_TYPE_DEFAULT_PROXY, none(), none(), 0));
+    let mut shown = 0usize;
+    let answer = net::get(FEED_HOST, FEED_PATH, "", MAX_FEED, |received| {
+        if received >= shown + (1 << 20) {
+            shown = received;
+            p.set_phase(&format!("Downloading the list from {}… {}", FEED_HOST, text::size(received as u64)));
         }
-        if session.0.is_null() {
-            return Err(http_error("open"));
-        }
-        WinHttpSetTimeouts(session.0, 30_000, 30_000, 30_000, 60_000);
-        set_option(session.0, OPTION_DECOMPRESSION, DECOMPRESSION_GZIP_DEFLATE);
-        let connection = Internet(WinHttpConnect(session.0, host.as_ptr(), 443, 0));
-        if connection.0.is_null() {
-            return Err(http_error("connect"));
-        }
-        let request = Internet(WinHttpOpenRequest(connection.0, verb.as_ptr(), path.as_ptr(), none(), none(), std::ptr::null(), FLAG_SECURE));
-        if request.0.is_null() {
-            return Err(http_error("request"));
-        }
-        // Only www.loldrivers.io: a redirection elsewhere is an error
-        set_option(request.0, OPTION_REDIRECT_POLICY, REDIRECT_POLICY_NEVER);
-        if WinHttpSendRequest(request.0, none(), 0, std::ptr::null(), 0, 0, 0) == 0 || WinHttpReceiveResponse(request.0, std::ptr::null_mut()) == 0 {
-            return Err(http_error("send"));
-        }
-        let mut status = 0u32;
-        let mut len = 4u32;
-        let ok = WinHttpQueryHeaders(request.0, QUERY_STATUS_CODE | QUERY_FLAG_NUMBER, none(), &mut status as *mut u32 as *mut c_void, &mut len, std::ptr::null_mut());
-        if ok == 0 || status != 200 {
-            return Err(format!("Cannot download the list: {} answered with HTTP status {}.", FEED_HOST, status));
-        }
-        let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
-        let mut len = std::mem::size_of_val(&st) as u32;
-        let ok = WinHttpQueryHeaders(request.0, QUERY_LAST_MODIFIED | QUERY_FLAG_SYSTEMTIME, none(), &mut st as *mut _ as *mut c_void, &mut len, std::ptr::null_mut());
-        let date = (ok != 0 && st.wYear >= 2000).then(|| utc_text(&st));
-        let mut data: Vec<u8> = Vec::new();
-        let mut shown = 0usize;
-        loop {
-            if p.cancelled() {
-                return Err(crate::compare::CANCELLED.into());
-            }
-            let mut available = 0u32;
-            if WinHttpQueryDataAvailable(request.0, &mut available) == 0 {
-                return Err(http_error("receive"));
-            }
-            if available == 0 {
-                break;
-            }
-            let start = data.len();
-            if start + available as usize > MAX_FEED {
-                return Err(format!("Cannot download the list: {} sent more data than a list of drivers.", FEED_HOST));
-            }
-            data.resize(start + available as usize, 0);
-            let mut read = 0u32;
-            if WinHttpReadData(request.0, data[start..].as_mut_ptr() as *mut c_void, available, &mut read) == 0 {
-                return Err(http_error("receive"));
-            }
-            data.truncate(start + read as usize);
-            if read == 0 {
-                break;
-            }
-            if data.len() >= shown + (1 << 20) {
-                shown = data.len();
-                p.set_phase(&format!("Downloading the list from {}… {}", FEED_HOST, text::size(shown as u64)));
-            }
-        }
-        Ok((data, date))
+        !p.cancelled()
+    });
+    match answer {
+        Ok(a) => Ok((a.data, a.modified.filter(|st| st.wYear >= 2000).map(|st| utc_text(&st)))),
+        Err(net::Failure::Connection(why)) => Err(format!("Cannot download the list from {}: {}.", FEED_HOST, why)),
+        Err(net::Failure::Status(status)) => Err(format!("Cannot download the list: {} answered with HTTP status {}.", FEED_HOST, status)),
+        Err(net::Failure::TooLarge) => Err(format!("Cannot download the list: {} sent more data than a list of drivers.", FEED_HOST)),
+        Err(net::Failure::Cancelled) => Err(crate::compare::CANCELLED.into()),
     }
 }
 
@@ -1339,8 +1010,6 @@ mod tests {
             assert!(read_feed(b).is_err(), "{:?}", b);
         }
         assert!(convert(b"[\xff]", "2030-01-02 03:04:05 UTC").is_err());
-        // A lone surrogate becomes a replacement character
-        assert_eq!(Json::new(r#""\ud800x""#).string().unwrap(), "\u{FFFD}x");
     }
 
     #[test]
