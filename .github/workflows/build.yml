@@ -90,7 +90,7 @@ jobs:
       # GitHub's machines run as administrator, without User Account Control. The tests that need
       # the user's own PC, or change it (a firewall rule...), are marked #[ignore] and do not run.
       - name: Test
-        run: cargo test --release --locked --bin DeltaScope
+        run: cargo test --release --locked --lib
 
   release:
     name: Publish the release
