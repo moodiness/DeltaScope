@@ -1,0 +1,23 @@
+# Proposes the updates of the dependencies (Cargo) and of the actions every week. The commit
+# messages follow the Conventional Commits that Release Please reads: an update of a dependency is
+# a fix (the next release says so), an update of an action is CI only.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: fix
+      include: scope
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci
+      include: scope
+    groups:
+      actions:
+        patterns: ['*']
