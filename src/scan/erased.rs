@@ -76,14 +76,16 @@ pub fn read_back(clearings: &[Clearing], queries: &[EventQuery], days: u32) -> V
             return v.clone();
         }
     }
-    let since = win::filetime_now().saturating_sub(u64::from(days) * DAY);
+    // Shadow copies are dated in local time
+    let mut local = crate::timeline::Local::default();
+    let since = local.local(win::filetime_now().saturating_sub(u64::from(days) * DAY));
     // Each cleared log as the shadow copies made before its last clearing hold it, newest first
     let mut held: Vec<(&str, &str, Vec<EventRecord>)> = Vec::new();
     let mut logs: Vec<&str> = clearings.iter().map(|c| c.log.as_str()).collect();
     logs.sort_unstable();
     logs.dedup();
     for log in logs {
-        let last = clearings.iter().filter(|c| c.log == log).map(|c| c.time).max().unwrap_or(0);
+        let last = local.local(clearings.iter().filter(|c| c.log == log).map(|c| c.time).max().unwrap_or(0));
         let wanted: Vec<EventQuery> = queries.iter().filter(|q| q.channel == log).copied().collect();
         if wanted.is_empty() {
             continue;
@@ -217,7 +219,9 @@ mod tests {
     #[test]
     #[ignore = "makes a log of its own and a shadow copy of drive C:, clears that log, then deletes both"]
     fn reads_back_a_cleared_log() {
+        use std::time::{Duration, Instant};
         const LOG: &str = "DeltaScopeTest";
+        let wanted = [EventQuery { channel: LOG, ids: &[4242], filter: "", level_max: 0, max: 10 }];
         assert!(win::is_admin(), "administrator rights are needed");
         let mut cleanup = Cleanup { log: LOG, shadow: None };
         let wrote = std::process::Command::new("powershell")
@@ -226,17 +230,29 @@ mod tests {
             .status()
             .unwrap();
         assert!(wrote.success());
-        // The Event Log service writes to the file a moment later
-        std::thread::sleep(std::time::Duration::from_secs(10));
+        // A shadow copy holds what the Event Log service has written to the file: wait for it
+        let file = super::super::traces::log_file(LOG).expect("the test log has no file");
+        let dir = super::super::locked::TempFolder::new("test-log").unwrap();
+        let in_file = |from: &str, name: &str| {
+            let copy = dir.file(name);
+            super::super::locked::copy_file(std::path::Path::new(from), &copy).ok()?;
+            Some(read_events_in_file(&copy.to_string_lossy(), &wanted, 1).events.len())
+        };
+        let started = Instant::now();
+        while in_file(&file, "live.evtx") != Some(1) {
+            assert!(started.elapsed() < Duration::from_secs(120), "the Event Log service did not write the event to {}", file);
+            std::thread::sleep(Duration::from_secs(2));
+        }
         let shadow = crate::recover::create_shadow("C:").unwrap();
         cleanup.shadow = Some(shadow.id.clone());
         assert!(std::process::Command::new("wevtutil").args(["cl", LOG]).status().unwrap().success());
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::thread::sleep(Duration::from_secs(2));
         let clears = [EventQuery { channel: "System", ids: &[104], filter: "", level_max: 0, max: 50 }];
         let found = clearings(&super::super::important_events::read_events(&clears, 1).events);
         assert!(found.iter().any(|c| c.log == LOG), "{:?}", found);
-        let back = read_back(&found, &[EventQuery { channel: LOG, ids: &[4242], filter: "", level_max: 0, max: 10 }], 1);
-        assert_eq!(back.len(), 1, "{:?}", back);
+        let back = read_back(&found, &wanted, 1);
+        let held = crate::recover::in_shadow(&shadow, &file).and_then(|p| in_file(&p, "shadow.evtx"));
+        assert_eq!(back.len(), 1, "{:?}; shadow copy {:?} holds {:?} of the events", back, shadow, held);
         assert_eq!((back[0].event.id, back[0].event.channel.as_str()), (4242, LOG));
         assert_eq!(back[0].shadow, shadow.created);
         assert!(found.iter().any(|c| c.log == LOG && c.time == back[0].erased));
