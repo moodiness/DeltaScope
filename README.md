@@ -17,7 +17,8 @@ protected the PC; "More info", then "Run anyway", starts them.
 New versions: at its first start, the window asks whether to check once a day for one. DeltaScope
 then asks GitHub (api.github.com) for the number of the latest version, nothing else, and points
 to its page when it is newer; it downloads and installs nothing. "Check once a day" and "Check for
-a new version", in the ☰ menu, change this or check at once.
+a new version", in the ☰ menu, change this or check at once; `DeltaScope-cli check-update` checks
+from a terminal.
 
 ## What it does
 
@@ -282,6 +283,7 @@ DeltaScope-cli monitor --program setup.exe --program msiexec.exe
 DeltaScope-cli record "C:\Downloads\setup.exe"
 DeltaScope-cli snap "Before cleanup" --shadow-copy
 DeltaScope-cli update-driver-list
+DeltaScope-cli check-update
 DeltaScope-cli help
 ```
 

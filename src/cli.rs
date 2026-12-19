@@ -11,7 +11,7 @@ use crate::monitor::{LiveEvent, LiveKind, Monitor, MonitorOptions};
 use crate::program_filter::ProgramFilter;
 use crate::scan::{self, ScanOptions};
 use crate::settings::{self, Settings};
-use crate::{compare, dircompare, report, rules, text, undo, win};
+use crate::{compare, dircompare, report, rules, text, undo, update, win};
 
 const USAGE: &str = r#"DeltaScope - sees everything that changes on a Windows PC: files, registry, drivers,
 services, tasks, processes, DLLs, ports, certificates and more.
@@ -125,6 +125,10 @@ Usage:
                                                     and malicious drivers, used by check, compare and monitor.
                                                     DeltaScope contacts www.loldrivers.io only for this.
       --from <drivers.json> Reads a drivers.json downloaded beforehand instead
+  DeltaScope-cli check-update                       Asks GitHub for the number of the latest version of
+                                                    DeltaScope and says whether it is newer than this one,
+                                                    with the page of its files. Nothing is downloaded or
+                                                    installed.
 
 DeltaScope-cli.exe is the console version, for terminals and scripts: the shell waits for the result.
 DeltaScope.exe accepts the same commands, but a terminal does not wait for it.
@@ -271,6 +275,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "network" => network_cmd(&mut rest),
         "network-log" => network_log_cmd(&mut rest),
         "update-driver-list" => update_driver_list(&mut rest),
+        "check-update" => check_update(&mut rest),
         "help" | "-h" | "--help" | "/?" | "-?" => {
             say(USAGE);
             Ok(())
@@ -1520,6 +1525,23 @@ fn update_driver_list(a: &mut Args) -> Result<(), Fail> {
     let p = Arc::new(ScanProgress::new());
     let msg = with_progress(&p, true, || crate::loldrivers::update(from.as_deref(), &p)).map_err(Fail::Error)?;
     say(&msg);
+    Ok(())
+}
+
+/// Says whether a newer version of DeltaScope is out, as GitHub tells it.
+fn check_update(a: &mut Args) -> Result<(), Fail> {
+    a.no_unknown_options()?;
+    if !a.0.is_empty() {
+        return Err(Fail::Usage(format!("check-update takes no argument: {}", a.0.join(" "))));
+    }
+    say("Asking GitHub for the latest version of DeltaScope…");
+    let latest = update::latest().map_err(|e| Fail::Error(format!("Cannot check for a new version: {}", e)))?;
+    let current = update::current();
+    if latest > current {
+        say(&format!("DeltaScope {} is out (this one is {}): {}", update::text(latest), update::text(current), update::release_page(latest)));
+    } else {
+        say(&format!("No newer version: the latest is DeltaScope {} (this one is {}).", update::text(latest), update::text(current)));
+    }
     Ok(())
 }
 
