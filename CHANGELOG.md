@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.10.0](https://github.com/moodiness/DeltaScope/compare/v1.9.0...v1.10.0) (2026-12-20)
+
+
+### Features
+
+* **reports:** group changes by program ([ba24b92](https://github.com/moodiness/DeltaScope/commit/ba24b924e709caf6be29c20c26ba247c74d41c92))
+
 ## [1.9.0](https://github.com/moodiness/DeltaScope/compare/v1.8.1...v1.9.0) (2026-12-20)
 
 
