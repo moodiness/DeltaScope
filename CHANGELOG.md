@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.8.1](https://github.com/moodiness/DeltaScope/compare/v1.8.0...v1.8.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **network:** a host keeps the name it had when the program talked to it ([93c9133](https://github.com/moodiness/DeltaScope/commit/93c9133bccf7cd9bce34e99e455928f94ca53475))
+
 ## [1.8.0](https://github.com/moodiness/DeltaScope/compare/v1.7.0...v1.8.0) (2026-12-20)
 
 
