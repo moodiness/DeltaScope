@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.7.0](https://github.com/moodiness/DeltaScope/compare/v1.6.0...v1.7.0) (2026-12-20)
+
+
+### Features
+
+* **compare:** name the programs of a comparison's changes from the background watch's log ([2f523f9](https://github.com/moodiness/DeltaScope/commit/2f523f97f505d827bf09ec431ec73b50014ceee5))
+* **memory:** save the code found in the memory of a process to files ([c95a025](https://github.com/moodiness/DeltaScope/commit/c95a025416c3ce915254d5cf6cf1105adc3c0a4c))
+
+
+### Bug Fixes
+
+* **memory:** stop flagging renamed program folders and OpenGL drivers ([06efbb6](https://github.com/moodiness/DeltaScope/commit/06efbb6c8f88ccb99107e8a06414e79dc05d6bea))
+* **monitor:** never name DeltaScope as the writer of a file it copies ([1603821](https://github.com/moodiness/DeltaScope/commit/160382148d0677141cc46c5099e69d834b2b1e0e))
+
 ## [1.6.0](https://github.com/moodiness/DeltaScope/compare/v1.5.0...v1.6.0) (2026-12-19)
 
 
