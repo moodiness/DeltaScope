@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.8.0](https://github.com/moodiness/DeltaScope/compare/v1.7.0...v1.8.0) (2026-12-20)
+
+
+### Features
+
+* **crashes:** list the crash reports Windows keeps, and flag crashes in code that belongs to no file ([c494241](https://github.com/moodiness/DeltaScope/commit/c4942410f778bd02418c4fc4063e9ebbcc10d9df))
+* **executed:** read the Program Compatibility Assistant's records of programs run ([c9eb421](https://github.com/moodiness/DeltaScope/commit/c9eb4215f3c033116982cd13a7e0c2bc1289ebdd))
+
 ## [1.7.0](https://github.com/moodiness/DeltaScope/compare/v1.6.0...v1.7.0) (2026-12-20)
 
 

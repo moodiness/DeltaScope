@@ -1,6 +1,6 @@
 [package]
 name = "deltascope"
-version = "1.7.0"
+version = "1.8.0"
 edition = "2021"
 description = "DeltaScope: Windows system change tracker (snapshots, comparison, live monitoring)"
 license = "MIT OR Apache-2.0"
