@@ -261,7 +261,7 @@ pub fn run_without_log(path_a: &str, path_b: &str, p: &ScanProgress, check_signa
         }
         let older = if recorded_as(&res.a).before(recorded_as(&res.b)) { &res.a } else { &res.b };
         let mut left_out = drop_unrecorded(recorded_as(older), &mut sa, &mut sb);
-        left_out.extend(crate::scan::executed::drop_unrecorded(recorded_as(older), &mut sa, &mut sb).map(String::from));
+        left_out.extend(crate::scan::executed::drop_unrecorded(recorded_as(older), &mut sa, &mut sb).into_iter().map(String::from));
         left_out.extend(crate::scan::events::drop_unrecorded(recorded_as(older), &mut sa, &mut sb).map(String::from));
         left_out.extend(crate::scan::events::drop_read_back(recorded_as(older), &mut sa, &mut sb).map(String::from));
         if recorded_as(older).before(Dev("2.2.0")) && !older.admin && drop_unlisted(&mut sa, &mut sb) {
@@ -1795,7 +1795,7 @@ pub fn sys_change(it: &SysItem, kind: ChangeKind) -> Change {
         "eventlogs" => &["Enabled", "Last cleared", "Maximum size"],
         "shadows" => &["Volume", "Created", "Maximum size"],
         "extensions" => &["Name", "Source", "Enabled"],
-        "executed" => &["Last run", "Runs", "Seen by", "Accounts"],
+        "executed" => &["Last run", "Runs", "Seen by", crate::scan::exec_traces::PCA_LAUNCHED, "Accounts"],
         "srum" => &[crate::scan::srum::SENT, crate::scan::srum::RECEIVED, crate::scan::srum::NETWORKS],
         "shellbags" => &[crate::scan::recent::LAST_OPENED, crate::scan::shellbags::DRIVE, crate::scan::shellbags::STILL_THERE],
         "crashes" => &[crate::scan::crashes::PROGRAM, crate::scan::crashes::EVENT, crate::scan::crashes::FAULT_MODULE],

@@ -1,5 +1,5 @@
 //! Traces of program execution that Windows keeps on its own: Prefetch, BAM/DAM, UserAssist,
-//! ShimCache (AppCompatCache) and Amcache.
+//! ShimCache (AppCompatCache), Amcache and the Program Compatibility Assistant (PCA).
 //!
 //! [`read_traces`] reads every source the current process is allowed to read. A source that
 //! cannot be read is listed in [`TraceScan::problems`] with a short reason; the others still work.
@@ -13,6 +13,7 @@
 //! | UserAssist | `Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist\{GUID}\Count` in `HKCU` and the user hives loaded under `HKU` | the user; other users' hives: administrators |
 //! | ShimCache  | `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\AppCompatCache`      | users |
 //! | Amcache    | `%SystemRoot%\AppCompat\Programs\Amcache.hve`, `Root\InventoryApplicationFile`, and `InventoryApplicationFile.db` next to it on recent Windows 11 | administrators |
+//! | PCA        | `%SystemRoot%\appcompat\pca\PcaAppLaunchDic.txt`, `PcaGeneralDb0.txt`, `PcaGeneralDb1.txt` (Windows 11 22H2 and later) | administrators |
 //!
 //! What each source means:
 //! - **Prefetch**: one `.pf` file per program (per command line for hosts such as `svchost.exe`
@@ -33,10 +34,27 @@
 //!   their SHA-1, product, publisher, version, size and link date, and when Windows recorded
 //!   them. Like ShimCache, an entry proves that the program was on the PC, not that it ran. The
 //!   hive is copied first (see the `amcache` module).
+//! - **PCA** (Program Compatibility Assistant, Windows 11 22H2 and later): the PCA service
+//!   (PcaSvc) watches the programs started and keeps two kinds of text files. `PcaAppLaunchDic.txt`
+//!   lists the programs launched from Explorer, one line each with its last launch
+//!   (`<path>|<YYYY-MM-DD HH:MM:SS.mmm>`, UTC, UTF-8 or the ANSI code page). `PcaGeneralDb0.txt`
+//!   and `PcaGeneralDb1.txt` (UTF-16LE without a byte order mark) hold what PCA noticed about
+//!   programs it watched, such as an installer that failed or a driver a program tried to load:
+//!   `<time UTC>|<status>|<path>|<product>|<publisher>|<version>|<program ID>|<message>`, the
+//!   product and publisher in lower case, the path with environment variables such as
+//!   `%USERPROFILE%` or `%programfiles%`. These are expanded with the environment of the account
+//!   DeltaScope runs as, because a line does not tell which account ran the program: a program
+//!   run from another account's profile shows under this account's profile. The status numbers
+//!   (0, 2, 3...) are not documented by Microsoft and are not shown; the message is. Only the
+//!   newest line about each program is kept. Both kinds of files prove that the program ran, and
+//!   they outlive what clears the event logs and a disabled Prefetch. They are missing on older
+//!   Windows and when the service never wrote them: then PCA lists nothing, and nothing is
+//!   reported.
 //!
 //! The parsers ([`decompress_mam`], [`parse_prefetch`], [`parse_shimcache`],
-//! [`parse_userassist`]) work on raw bytes, so they also accept files and values copied from
-//! another machine (UserAssist folder GUIDs are always translated with this PC's folders).
+//! [`parse_userassist`], [`parse_pca_launches`], [`parse_pca_general`]) work on raw bytes, so they
+//! also accept files and values copied from another machine (UserAssist folder GUIDs are always
+//! translated with this PC's folders, PCA paths expanded with this PC's environment).
 //!
 //! `windows-sys` 0.52 features used: `Wdk_Storage_FileSystem`, `Win32_Foundation`,
 //! `Win32_Security`, `Win32_Security_Authorization`, `Win32_Storage_FileSystem`,
@@ -44,12 +62,14 @@
 //! `Win32_System_Registry`, `Win32_System_SystemInformation`, `Win32_System_Threading`,
 //! `Win32_System_WindowsProgramming`, `Win32_UI_Shell`.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, OsString};
-use std::io::ErrorKind;
+use std::fs::File;
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::os::windows::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
 use windows_sys::core::{GUID, PWSTR};
@@ -84,6 +104,8 @@ use windows_sys::Win32::System::WindowsProgramming::{
 };
 use windows_sys::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY};
 
+use crate::model::fold_path;
+
 // =================================================================================================
 // Public types
 // =================================================================================================
@@ -101,16 +123,19 @@ pub enum TraceSource {
     ShimCache,
     /// The inventory of programs in Amcache.hve.
     Amcache,
+    /// The text files of the Program Compatibility Assistant.
+    Pca,
 }
 
 impl TraceSource {
     /// Every source, in the order [`read_traces`] reads them.
-    pub const ALL: [TraceSource; 5] = [
+    pub const ALL: [TraceSource; 6] = [
         TraceSource::Prefetch,
         TraceSource::Bam,
         TraceSource::UserAssist,
         TraceSource::ShimCache,
         TraceSource::Amcache,
+        TraceSource::Pca,
     ];
 
     /// Short display name.
@@ -121,6 +146,7 @@ impl TraceSource {
             TraceSource::UserAssist => "UserAssist",
             TraceSource::ShimCache => "ShimCache",
             TraceSource::Amcache => "Amcache",
+            TraceSource::Pca => "PCA",
         }
     }
 
@@ -139,7 +165,8 @@ pub struct Trace {
     /// name available (the executable name from Prefetch, a Store app ID from BAM or UserAssist...).
     pub path: String,
     /// FILETIMEs (UTC, 100 ns since 1601) of the runs known, newest first: up to 8 for Prefetch,
-    /// 1 for BAM/DAM and UserAssist, none for ShimCache.
+    /// 1 for BAM/DAM, UserAssist and the PCA launch list, none for ShimCache, Amcache and the
+    /// other PCA files.
     pub runs: Vec<u64>,
     /// Number of runs (Prefetch, UserAssist); 0 when unknown.
     pub run_count: u32,
@@ -150,9 +177,10 @@ pub struct Trace {
     /// ShimCache: position in the cache (0 = most recent); 0 otherwise.
     pub position: u32,
     /// Prefetch: the .pf file name; BAM: "bam" or "dam"; UserAssist: the GUID of the Count key;
-    /// Amcache: the SHA-1.
+    /// Amcache: the SHA-1; PCA: the name of the file.
     pub detail: String,
-    /// Properties of the program this source gives (Amcache: SHA-1, product, publisher...).
+    /// Properties of the program this source gives (Amcache: SHA-1, product, publisher...; PCA:
+    /// its message, product, publisher, version).
     pub facts: Vec<(&'static str, String)>,
 }
 
@@ -218,6 +246,7 @@ pub fn read_traces() -> TraceScan {
     read_userassist(&mut scan);
     read_shimcache(&mut scan, &devices);
     read_amcache(&mut scan);
+    read_pca(&mut scan);
     scan
 }
 
@@ -1289,6 +1318,245 @@ fn read_amcache(scan: &mut TraceScan) {
         })),
         Err(why) => scan.problems.push((source, why)),
     }
+}
+
+// =================================================================================================
+// PCA (Program Compatibility Assistant)
+// =================================================================================================
+
+/// The property of a program run that tells its last launch from Explorer, as PCA recorded it.
+pub const PCA_LAUNCHED: &str = "Launched (PCA)";
+/// The property that tells when PCA last noticed something about a program.
+pub const PCA_RECORDED: &str = "Recorded by PCA";
+/// The property that holds what PCA last noticed about a program ("Installer failed"...).
+pub const PCA_MESSAGE: &str = "PCA message";
+/// The properties only PCA gives a program run (it also gives the product, publisher and
+/// version, which Amcache gives too).
+pub const PCA_PROPS: &[&str] = &[PCA_LAUNCHED, PCA_RECORDED, PCA_MESSAGE];
+
+/// The folder of the PCA files, under the Windows folder.
+const PCA_FOLDER: &str = r"appcompat\pca";
+/// The programs launched from Explorer, with their last launch.
+const PCA_LAUNCH_FILE: &str = "PcaAppLaunchDic.txt";
+/// What PCA noticed about the programs it watched, in two files.
+const PCA_GENERAL_FILES: [&str; 2] = ["PcaGeneralDb0.txt", "PcaGeneralDb1.txt"];
+/// Most lines read from each PCA file, the last ones of the file first (a general file grows to
+/// about 2 MB, some ten thousand lines, before PCA writes to the other one).
+const MAX_PCA_LINES: usize = 50_000;
+/// Most bytes read from each PCA file, at its end (real ones hold a few megabytes at most).
+const MAX_PCA_FILE_SIZE: u64 = 16 << 20;
+
+/// One line of `PcaGeneralDb0.txt` or `PcaGeneralDb1.txt`, as read by [`parse_pca_general`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PcaRecord {
+    /// When PCA wrote the line (FILETIME, UTC).
+    pub time: u64,
+    /// Path of the program, its environment variables expanded.
+    pub path: String,
+    /// Product and publisher, in lower case as PCA records them ("®" becomes "r").
+    pub product: String,
+    pub publisher: String,
+    pub version: String,
+    /// What PCA noticed ("Installer failed", "PCA resolve is called, resolver name: ...").
+    pub message: String,
+}
+
+impl PcaRecord {
+    /// The properties of a program run that this line gives.
+    fn facts(&self) -> Vec<(&'static str, String)> {
+        let mut v = vec![(PCA_RECORDED, crate::win::format_filetime(self.time))];
+        for (name, value) in [
+            (PCA_MESSAGE, &self.message),
+            (super::amcache::PRODUCT, &self.product),
+            (super::amcache::PUBLISHER, &self.publisher),
+            (super::amcache::VERSION, &self.version),
+        ] {
+            if !value.is_empty() {
+                v.push((name, value.clone()));
+            }
+        }
+        v
+    }
+}
+
+/// Reads the PCA files of `%SystemRoot%\appcompat\pca`. Missing files are not a problem (older
+/// Windows, or the PCA service never wrote them); one that exists but cannot be read is.
+fn read_pca(scan: &mut TraceScan) {
+    let folder = windows_directory().join(PCA_FOLDER);
+    let mut reasons: Vec<String> = Vec::new();
+    let mut read = |name: &str| match read_pca_file(&folder.join(name)) {
+        Ok(data) => data,
+        Err(why) => {
+            if !reasons.contains(&why) {
+                reasons.push(why);
+            }
+            None
+        }
+    };
+    let launches = read(PCA_LAUNCH_FILE).map(|data| parse_pca_launches(&data)).unwrap_or_default();
+    let mut records = Vec::new();
+    for name in PCA_GENERAL_FILES {
+        if let Some(data) = read(name) {
+            records.extend(parse_pca_general(&data, &crate::win::expand_env).into_iter().map(|r| (r, name)));
+        }
+    }
+    scan.traces.extend(pca_traces(launches, records));
+    if !reasons.is_empty() {
+        scan.problems.push((TraceSource::Pca, reasons.join("; ")));
+    }
+}
+
+/// The traces of the PCA files: one per launch (newest first), then one per program the general
+/// files name, from the newest line about it (`records`: each line with the name of its file).
+fn pca_traces(launches: Vec<(String, u64)>, mut records: Vec<(PcaRecord, &str)>) -> Vec<Trace> {
+    let mut traces: Vec<Trace> = launches
+        .into_iter()
+        .map(|(path, time)| {
+            let mut trace = Trace::new(TraceSource::Pca, path);
+            trace.runs.push(time);
+            trace.detail = PCA_LAUNCH_FILE.to_string();
+            trace
+        })
+        .collect();
+    sort_newest_first(&mut traces);
+    records.sort_by_key(|(record, _)| Reverse(record.time));
+    let mut named = HashSet::new();
+    for (record, file) in records {
+        if named.insert(fold_path(&record.path)) {
+            let facts = record.facts();
+            let mut trace = Trace::new(TraceSource::Pca, record.path);
+            trace.facts = facts;
+            trace.detail = file.to_string();
+            traces.push(trace);
+        }
+    }
+    traces
+}
+
+/// Reads a PCA file, only its last [`MAX_PCA_FILE_SIZE`] bytes when it is larger. `Ok(None)`
+/// when it does not exist.
+fn read_pca_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let describe = |error: std::io::Error| match error.kind() {
+        ErrorKind::PermissionDenied => ACCESS_DENIED_ADMIN.to_string(),
+        _ => format!("cannot read {} (Windows error {})", name, error.raw_os_error().unwrap_or(0)),
+    };
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(describe(error)),
+    };
+    let size = file.metadata().map_err(describe)?.len();
+    if size > MAX_PCA_FILE_SIZE {
+        // An even offset keeps the UTF-16 characters whole
+        file.seek(SeekFrom::Start((size - MAX_PCA_FILE_SIZE) & !1)).map_err(describe)?;
+    }
+    let mut data = Vec::new();
+    file.take(MAX_PCA_FILE_SIZE).read_to_end(&mut data).map_err(describe)?;
+    Ok(Some(data))
+}
+
+/// Text of a PCA file: UTF-16LE with or without a byte order mark (the general files have none:
+/// the first character, a digit, then has a NUL high byte), otherwise UTF-8, or the ANSI code page
+/// when it is not valid UTF-8.
+fn pca_text(data: &[u8]) -> Cow<'_, str> {
+    if let Some(rest) = data.strip_prefix(&[0xFF, 0xFE]) {
+        return Cow::Owned(utf16_to_string(rest));
+    }
+    if data.get(1) == Some(&0) {
+        return Cow::Owned(utf16_to_string(data));
+    }
+    let data = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data);
+    match std::str::from_utf8(data) {
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => Cow::Owned(ansi_to_string(data)),
+    }
+}
+
+/// The lines of a PCA file worth parsing, the last ones first, at most [`MAX_PCA_LINES`].
+fn pca_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines()
+        .rev()
+        .take(MAX_PCA_LINES)
+        .map(|line| line.trim_matches(|c: char| c == '\0' || c.is_whitespace()))
+        .filter(|line| !line.is_empty())
+}
+
+/// Parses a PCA time, "2026-12-20 00:46:08.690" (UTC), into a FILETIME.
+fn parse_pca_time(text: &str) -> Option<u64> {
+    let (date, time) = text.trim().split_once(' ')?;
+    super::important_events::parse_system_time(&format!("{date}T{time}")).filter(|&t| is_valid_filetime(t))
+}
+
+/// Parses `PcaAppLaunchDic.txt` into (path, last launch FILETIME) pairs, the last lines of the
+/// file first:
+///
+/// ```text
+/// C:\Program Files\BraveSoftware\Brave-Origin\Application\brave.exe|2026-12-20 00:46:08.690
+/// ```
+///
+/// The time is UTC. Lines without exactly two fields, a path and a valid time are skipped.
+pub fn parse_pca_launches(data: &[u8]) -> Vec<(String, u64)> {
+    pca_lines(&pca_text(data))
+        .filter_map(|line| {
+            let mut fields = line.split('|');
+            let (Some(path), Some(time), None) = (fields.next(), fields.next(), fields.next()) else {
+                return None;
+            };
+            let path = path.trim();
+            let time = parse_pca_time(time)?;
+            (!path.is_empty()).then(|| (path.to_string(), time))
+        })
+        .collect()
+}
+
+/// Parses `PcaGeneralDb0.txt` or `PcaGeneralDb1.txt`, the last lines of the file first. Each
+/// line has 8 fields separated by "|":
+///
+/// ```text
+/// 2026-11-25 14:07:06.674|0|%USERPROFILE%\Downloads\dxwebsetup.exe|microsoftr windowsr operating system|microsoft corporation|9.29.1974.0|0006ee59cd3464771292b3042f902583bd4100000904|Installer failed
+/// time (UTC)             |status|path                             |product                             |publisher            |version    |program ID                                |message
+/// ```
+///
+/// `expand` expands the environment variables of the path. The status must be a number (its
+/// meaning is not documented, so it is not kept); the message is the rest of the line. Lines
+/// without a valid time, a status or a path, or with fewer fields, are skipped.
+pub fn parse_pca_general(data: &[u8], expand: &dyn Fn(&str) -> String) -> Vec<PcaRecord> {
+    pca_lines(&pca_text(data))
+        .filter_map(|line| {
+            let mut fields = line.splitn(8, '|');
+            let mut field = || fields.next().map(str::trim);
+            let time = parse_pca_time(field()?)?;
+            let status = field()?;
+            let path = field()?;
+            if status.is_empty() || !status.bytes().all(|b| b.is_ascii_digit()) || path.is_empty() {
+                return None;
+            }
+            let path = expand(path);
+            let (product, publisher, version) = (field()?.to_string(), field()?.to_string(), field()?.to_string());
+            let _program_id = field()?;
+            let message = field()?.to_string();
+            Some(PcaRecord { time, path, product, publisher, version, message })
+        })
+        .collect()
+}
+
+windows_targets::link!("kernel32.dll" "system" fn MultiByteToWideChar(codepage: u32, flags: u32, src: *const u8, src_len: i32, dst: *mut u16, dst_len: i32) -> i32);
+
+/// Text in the ANSI code page.
+fn ansi_to_string(bytes: &[u8]) -> String {
+    let Ok(len) = i32::try_from(bytes.len()) else {
+        return String::from_utf8_lossy(bytes).into_owned();
+    };
+    // SAFETY: `bytes` is readable for `len` bytes; a null output asks for the size needed.
+    let needed = unsafe { MultiByteToWideChar(0, 0, bytes.as_ptr(), len, null_mut(), 0) };
+    if needed <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut units = vec![0u16; needed as usize];
+    // SAFETY: `units` is writable for `needed` code units.
+    let written = unsafe { MultiByteToWideChar(0, 0, bytes.as_ptr(), len, units.as_mut_ptr(), needed) };
+    String::from_utf16_lossy(&units[..written.max(0) as usize])
 }
 
 // =================================================================================================
@@ -2866,6 +3134,118 @@ mod tests {
             replace_word(r"\\Box\share Boxes box", "box", "<computer>"),
             r"\\<computer>\share Boxes <computer>"
         );
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // PCA
+    // ---------------------------------------------------------------------------------------------
+
+    #[test]
+    fn pca_launch_list() {
+        let text = "C:\\Program Files\\BraveSoftware\\Brave-Origin\\Application\\brave.exe|2026-12-20 00:46:08.690\r\n\
+            D:\\Spotify.exe|2026-12-19 23:23:03.958\r\n\
+            C:\\Users\\José\\x.exe|2026-12-19 23:23:03\r\n\
+            no time\r\n\
+            |2026-12-19 23:23:03.958\r\n\
+            C:\\a.exe|2026-02-30 10:00:00.000\r\n\
+            C:\\b.exe|x|2026-12-19 23:23:03.958\r\n\
+            C:\\c.exe|2026-12-19T23:23:03.958\r\n\
+            \r\n";
+        let expected = vec![
+            (r"C:\Users\José\x.exe".to_string(), 134_421_961_830_000_000),
+            (r"D:\Spotify.exe".to_string(), 134_421_961_839_580_000),
+            (r"C:\Program Files\BraveSoftware\Brave-Origin\Application\brave.exe".to_string(), 134_422_011_686_900_000),
+        ];
+        assert_eq!(parse_pca_launches(text.as_bytes()), expected);
+        // The same list with a byte order mark, in UTF-8 or UTF-16
+        assert_eq!(parse_pca_launches(&[&[0xEF, 0xBB, 0xBF][..], text.as_bytes()].concat()), expected);
+        assert_eq!(parse_pca_launches(&[&[0xFF, 0xFE][..], &utf16le(text)[..]].concat()), expected);
+        assert!(parse_pca_launches(b"").is_empty());
+    }
+
+    #[test]
+    fn pca_general_files() {
+        let text = "2026-11-25 14:07:06.674|0|%USERPROFILE%\\Downloads\\dxwebsetup.exe|microsoftr windowsr operating system|microsoft corporation|9.29.1974.0|0006ee59cd3464771292b3042f902583bd4100000904|Installer failed\r\n\
+            2026-11-25 14:10:38.708|3|%USERPROFILE%\\Downloads\\SpotifySetup.exe|spotify|spotify ltd|1.3.10.2586.g81a118a22460|0006129ab4d120069384fd452f4890da441a00000000|PCA resolve is called, resolver name: DetectorShim_KernelDriver, result: 0\r\n\
+            2026-11-25 14:10:38.708|x|C:\\bad status.exe|a|b|c|d|e\r\n\
+            2026-11-25 14:10:38.708|2|C:\\too few fields.exe|a|b|c|d\r\n\
+            not a time|2|C:\\x.exe|a|b|c|d|e\r\n\
+            2026-11-25 14:10:38.708|2||a|b|c|d|e\r\n";
+        let expand = |path: &str| path.replace("%USERPROFILE%", r"C:\Users\Bob");
+        // UTF-16LE without a byte order mark, as Windows writes these files
+        let records = parse_pca_general(&utf16le(text), &expand);
+        assert_eq!(
+            records,
+            vec![
+                PcaRecord {
+                    time: 134_400_894_387_080_000,
+                    path: r"C:\Users\Bob\Downloads\SpotifySetup.exe".into(),
+                    product: "spotify".into(),
+                    publisher: "spotify ltd".into(),
+                    version: "1.3.10.2586.g81a118a22460".into(),
+                    message: "PCA resolve is called, resolver name: DetectorShim_KernelDriver, result: 0".into(),
+                },
+                PcaRecord {
+                    time: 134_400_892_266_740_000,
+                    path: r"C:\Users\Bob\Downloads\dxwebsetup.exe".into(),
+                    product: "microsoftr windowsr operating system".into(),
+                    publisher: "microsoft corporation".into(),
+                    version: "9.29.1974.0".into(),
+                    message: "Installer failed".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn pca_keeps_the_newest_line_about_each_program() {
+        let record = |time, path: &str, message: &str| PcaRecord { time, path: path.into(), message: message.into(), ..Default::default() };
+        let traces = pca_traces(
+            vec![(r"D:\Spotify.exe".into(), T1), (r"C:\x.exe".into(), T3)],
+            vec![(record(T1, r"C:\Setup.exe", "older"), "PcaGeneralDb0.txt"), (record(T2, r"C:\SETUP.EXE", "newer"), "PcaGeneralDb1.txt")],
+        );
+        assert!(traces.iter().all(|t| t.source == TraceSource::Pca));
+        let launches: Vec<(&str, &[u64])> = traces.iter().take(2).map(|t| (t.path.as_str(), t.runs.as_slice())).collect();
+        assert_eq!(launches, vec![(r"C:\x.exe", &[T3][..]), (r"D:\Spotify.exe", &[T1][..])]);
+        assert_eq!(traces.len(), 3);
+        let setup = &traces[2];
+        assert!(setup.runs.is_empty());
+        assert_eq!(setup.detail, "PcaGeneralDb1.txt");
+        assert!(setup.facts.contains(&(PCA_MESSAGE, "newer".to_string())));
+    }
+
+    #[test]
+    fn pca_of_this_pc() {
+        let folder = windows_directory().join(PCA_FOLDER);
+        if !folder.is_dir() {
+            println!("PCA: no folder of its own on this PC (Windows before 11 22H2)");
+            return;
+        }
+        let mut launches = Vec::new();
+        let mut records = Vec::new();
+        for name in std::iter::once(PCA_LAUNCH_FILE).chain(PCA_GENERAL_FILES) {
+            match read_pca_file(&folder.join(name)) {
+                Ok(None) => println!("PCA: no {name}"),
+                Ok(Some(data)) if name == PCA_LAUNCH_FILE => launches = parse_pca_launches(&data),
+                Ok(Some(data)) => records.extend(parse_pca_general(&data, &crate::win::expand_env)),
+                Err(why) => {
+                    println!("PCA not read: {why}");
+                    return;
+                }
+            }
+        }
+        let programs = pca_traces(launches.clone(), records.iter().cloned().map(|r| (r, "")).collect()).len();
+        println!(
+            "PCA: {} launches, {} lines of the general files ({} with a message, {} paths with a variable left), {} traces",
+            launches.len(),
+            records.len(),
+            records.iter().filter(|r| !r.message.is_empty()).count(),
+            records.iter().filter(|r| r.path.contains('%')).count(),
+            programs
+        );
+        // The times are UTC: none can be later than now
+        let now = crate::win::filetime_now() + 60 * 10_000_000;
+        assert!(launches.iter().map(|l| l.1).chain(records.iter().map(|r| r.time)).all(|t| t <= now));
     }
 
     fn describe(trace: &Trace) -> String {

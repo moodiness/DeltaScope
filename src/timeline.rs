@@ -12,12 +12,16 @@ use rayon::prelude::*;
 use crate::contents::{Contents, Entry};
 use crate::model::SysItem;
 use crate::scan::devices::{FIRST_INSTALLED, LAST_CONNECTED, LAST_REMOVED};
+use crate::scan::exec_traces::PCA_LAUNCHED;
 use crate::scan::recent::{FIRST_OPENED, LAST_OPENED, LAST_TYPED};
 
 /// 100 ns ticks per second, hour and day.
 const SECOND: u64 = 10_000_000;
 const HOUR: u64 = 3600 * SECOND;
 pub const DAY: u64 = 24 * HOUR;
+/// A PCA launch this close to a run another source dated is the same run: the sources do not date
+/// a start at the same instant (Prefetch writes its time about ten seconds after it).
+const SAME_RUN: u64 = 30 * SECOND;
 /// Dates before 1980 are placeholders (1601, 1970...) rather than real events.
 const OLDEST: u64 = 119_600_064_000_000_000;
 
@@ -161,7 +165,8 @@ pub fn parse_local(s: &str) -> Option<u64> {
 }
 
 /// The dates a system item holds, with what they mean. "Run times" lists every run Prefetch
-/// remembers; "Last run" is used when there is no such list.
+/// remembers; "Last run" is used when there is no such list. The launch PCA dates is one more
+/// run, unless it is one of these.
 pub fn item_moments(it: &SysItem) -> Vec<(u64, What)> {
     let mut v = Vec::new();
     match it.category.as_str() {
@@ -171,6 +176,9 @@ pub fn item_moments(it: &SysItem) -> Vec<(u64, What)> {
                 v.extend(it.get("Last run").and_then(parse_local).map(|t| (t, What::ProgramRun)));
             } else {
                 v.extend(runs.into_iter().map(|t| (t, What::ProgramRun)));
+            }
+            if let Some(t) = it.get(PCA_LAUNCHED).and_then(parse_local).filter(|t| !v.iter().any(|(r, _)| r.abs_diff(*t) <= SAME_RUN)) {
+                v.push((t, What::ProgramRun));
             }
         }
         "events" => v.extend(it.get("Time").and_then(parse_local).map(|t| (t, What::Event))),
@@ -337,6 +345,14 @@ mod tests {
         let m = item_moments(&run);
         assert_eq!(m.len(), 2);
         assert!(m.iter().all(|(_, w)| *w == What::ProgramRun));
+        // The launch PCA dates: the same run as the one Prefetch dated seconds later, or one more
+        run.set(PCA_LAUNCHED, "2026-12-18 09:59:52");
+        assert_eq!(item_moments(&run).len(), 2);
+        run.set(PCA_LAUNCHED, "2026-12-19 08:00:00");
+        assert_eq!(item_moments(&run).len(), 3);
+        let mut pca = SysItem::new("executed", r"C:\Tools\y.exe");
+        pca.set(PCA_LAUNCHED, "2026-12-19 08:00:00");
+        assert_eq!(item_moments(&pca), vec![(parse_local("2026-12-19 08:00:00").unwrap(), What::ProgramRun)]);
         let mut e = SysItem::new("events", "System 7045 #123");
         e.set("Time", "2026-12-18 10:05:00");
         assert_eq!(item_moments(&e), vec![(parse_local("2026-12-18 10:05:00").unwrap(), What::Event)]);
