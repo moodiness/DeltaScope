@@ -548,7 +548,7 @@ mod tests {
         let finding = memory::Finding { kind: Kind::FromMemory, regions: 1, bytes: 4096, addresses: vec![0x1F0000], detail: None };
         let found: Vec<memory::ProcessFindings> = [1200, 800]
             .into_iter()
-            .map(|pid| memory::ProcessFindings { pid, program: program.into(), findings: vec![finding.clone()], walked: 1 })
+            .map(|pid| memory::ProcessFindings { pid, program: program.into(), findings: vec![finding.clone()], walked: 1, gpu: None })
             .collect();
         let it = memory::group(&found).remove(0);
         let added = crate::compare::sys_change(&it, crate::model::ChangeKind::Added);

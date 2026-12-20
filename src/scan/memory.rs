@@ -13,9 +13,14 @@
 //!   does the emulator that runs x64 and x86 programs on an ARM64 PC: they are left out).
 //!
 //! Shown as expected rather than as points of interest: a program that loads DLLs of its own from
-//! memory by design (WireGuard) and carries the signature of its publisher, and 64 KB or less of
+//! memory by design (WireGuard) and carries the signature of its publisher, 64 KB or less of
 //! writable and executable memory in a signed program (programs that hook their own functions do
-//! this; injected payloads are larger, and DLLs loaded from memory are found by their header).
+//! this; injected payloads are larger, and DLLs loaded from memory are found by their header), and
+//! 1 MB or less of it in a program that draws with an OpenGL driver that compiles code into such
+//! memory (NVIDIA's and AMD's do).
+//!
+//! A program whose folder was renamed after Windows first ran it keeps, in memory, the old name of
+//! its file: it is the same program when the headers in memory are those of its file.
 //!
 //! Only the first kilobyte of a region is ever read (to recognize a program's header): memory is
 //! never copied nor kept. The code itself is saved to files only when the user asks for it, one
@@ -87,6 +92,16 @@ const JIT_PROGRAMS: &[&str] = &[
 ];
 /// Files next to a Chromium-based program (Electron and CEF apps, which compile JavaScript).
 const CHROMIUM_FILES: &[&str] = &["resources.pak", "chrome_100_percent.pak", "v8_context_snapshot.bin", "snapshot_blob.bin"];
+/// Graphics drivers that compile code into writable and executable memory of the programs that
+/// draw with OpenGL, and what to call them.
+const GPU_COMPILERS: &[(&str, &str)] = &[
+    ("nvoglv64.dll", "NVIDIA OpenGL driver"),
+    ("nvoglv32.dll", "NVIDIA OpenGL driver"),
+    ("atio6axx.dll", "AMD OpenGL driver"),
+    ("atioglxx.dll", "AMD OpenGL driver"),
+];
+/// Writable and executable memory expected at most in a program that draws with one of them.
+const GPU_WRITABLE: u64 = 1024 * 1024;
 /// Programs that load DLLs embedded in them from memory by design, with the publisher whose valid
 /// signature they must carry (a copy under the same name signed by anyone else stays a point of
 /// interest).
@@ -171,6 +186,9 @@ pub struct ProcessFindings {
     /// Regions of its address space looked at (to measure the scan)
     #[cfg_attr(not(test), allow(dead_code))]
     pub walked: usize,
+    /// The graphics driver loaded in it that compiles code into writable and executable memory
+    /// (see GPU_COMPILERS), when it has such memory.
+    pub gpu: Option<&'static str>,
 }
 
 /// The processes of this PC with code that no file explains (administrators only).
@@ -189,19 +207,24 @@ pub fn items() -> Vec<SysItem> {
         .filter_map(|&pid| if Instant::now() > deadline { None } else { scan_process(pid, &dev) })
         .filter(|p| !p.findings.is_empty())
         .collect();
-    // Writable and executable bytes per program, all its processes together
-    let mut writable: HashMap<String, u64> = HashMap::new();
+    // Writable and executable bytes per program, all its processes together, and the graphics
+    // driver that compiles code in all of them
+    let mut writable: HashMap<String, (u64, Option<&'static str>)> = HashMap::new();
     for p in &found {
         for f in p.findings.iter().filter(|f| f.kind == Kind::Writable) {
-            *writable.entry(p.program.to_uppercase()).or_default() += f.bytes;
+            let e = writable.entry(p.program.to_uppercase()).or_insert((0, p.gpu));
+            e.0 += f.bytes;
+            if p.gpu.is_none() {
+                e.1 = None;
+            }
         }
     }
     let mut items = group(&found);
     for it in &mut items {
         let program = it.get(PROGRAM).unwrap_or_default().to_string();
         let Some(kind) = it.key.rsplit_once(SEP).and_then(|(_, k)| Kind::from_name(k)) else { continue };
-        let bytes = writable.get(&program.to_uppercase()).copied().unwrap_or(0);
-        if let Some(why) = expected(kind, &program, bytes, crate::signature::check) {
+        let (bytes, gpu) = writable.get(&program.to_uppercase()).copied().unwrap_or((0, None));
+        if let Some(why) = expected(kind, &program, bytes, gpu, crate::signature::check) {
             it.set(EXPECTED, why);
             it.noise = true;
         }
@@ -210,10 +233,11 @@ pub fn items() -> Vec<SysItem> {
 }
 
 /// Why a finding is expected, if it is (`check` gives the signature of a file, `writable` the
-/// writable and executable bytes of the program): a program that loads DLLs of its own from
-/// memory by design and carries a valid signature of its publisher, or little writable and
-/// executable memory in a program with a valid signature.
-fn expected(kind: Kind, program: &str, writable: u64, check: impl Fn(&str) -> crate::signature::SigInfo) -> Option<String> {
+/// writable and executable bytes of the program, `gpu` the graphics driver that compiles code in
+/// all its processes): a program that loads DLLs of its own from memory by design and carries a
+/// valid signature of its publisher, some writable and executable memory in a program that draws
+/// with a driver that compiles code into it, or little of it in a program with a valid signature.
+fn expected(kind: Kind, program: &str, writable: u64, gpu: Option<&str>, check: impl Fn(&str) -> crate::signature::SigInfo) -> Option<String> {
     match kind {
         Kind::FromMemory => {
             let name = crate::model::path_file_name(program);
@@ -221,6 +245,11 @@ fn expected(kind: Kind, program: &str, writable: u64, check: impl Fn(&str) -> cr
             let sig = check(program);
             (sig.valid && sig.signer.eq_ignore_ascii_case(publisher))
                 .then(|| format!("{} loads DLLs of its own from memory, and this program carries its signature", publisher))
+        }
+        Kind::Writable if writable > 0 && writable <= GPU_WRITABLE && gpu.is_some() => {
+            let dll = gpu?;
+            let (_, what) = GPU_COMPILERS.iter().find(|(d, _)| d.eq_ignore_ascii_case(dll))?;
+            Some(format!("{} or less, in a program that draws with the {} ({}), which compiles code into such memory", crate::text::size(GPU_WRITABLE), what, dll))
         }
         Kind::Writable if writable > 0 && writable <= SMALL_WRITABLE => {
             let sig = check(program);
@@ -417,6 +446,35 @@ fn file_id(path: &str) -> Option<(u32, u64)> {
     }
 }
 
+/// The first bytes of a file (as many as `read_header` reads in memory).
+fn file_start(path: &str) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut b = Vec::with_capacity(HEADER_SIZE);
+    std::fs::File::open(path).ok()?.take(HEADER_SIZE as u64).read_to_end(&mut b).ok()?;
+    Some(b)
+}
+
+/// The headers of a program in memory are those of a file: its first SizeOfHeaders bytes (within
+/// what was read of both, the PE header at least) are the same, but for ImageBase, where Windows
+/// writes the address it loaded the program at.
+fn same_headers(memory: &[u8], file: &[u8]) -> bool {
+    if pe_header(memory).is_none() {
+        return false;
+    }
+    let at = |b: &[u8], i: usize| b.get(i..i + 4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]) as usize);
+    let Some(e) = at(memory, 0x3C) else { return false };
+    let optional = e + 24;
+    // SizeOfHeaders, at the same place in the optional headers of 32-bit and 64-bit programs
+    let Some(headers) = at(memory, optional + 60) else { return false };
+    // ImageBase: 8 bytes in the optional header of a 64-bit program (magic 0x20B), 4 otherwise
+    let image_base = match memory.get(optional..optional + 2) {
+        Some([0x0B, 0x02]) => optional + 24..optional + 32,
+        _ => optional + 28..optional + 32,
+    };
+    let n = headers.min(memory.len()).min(file.len());
+    n > optional && (0..n).all(|i| image_base.contains(&i) || memory[i] == file[i])
+}
+
 /// Whether the memory at the image base is the process's own program.
 fn replaced(h: HANDLE, base: usize, native: Option<&str>, program: &str, dev: &DeviceMap) -> Option<Finding> {
     let mut f = Finding::new(Kind::Replaced);
@@ -442,6 +500,9 @@ fn replaced(h: HANDLE, base: usize, native: Option<&str>, program: &str, dev: &D
     let mapped32 = dev.to_win32(&mapped);
     match (file_id(program), file_id(&mapped32)) {
         (Some(a), Some(b)) if a == b => None,
+        // Windows keeps the name the file had when it first mapped it: a program whose folder was
+        // renamed since, started again from its new name, still shows the old one
+        (Some(_), None) if read_header(h, base).zip(file_start(program)).is_some_and(|(m, f)| same_headers(&m, &f)) => None,
         (Some(_), _) => {
             f.detail = Some(format!("Mapped at its image base: {}", mapped32));
             Some(f)
@@ -462,8 +523,19 @@ pub(super) fn hollowed(h: HANDLE, program: &str, dev: &DeviceMap) -> Option<Find
 /// code while it runs, nor is it run by the emulator of an ARM64 PC (which translates the code of
 /// x64 and x86 programs into such memory).
 pub(super) fn flags_writable(h: HANDLE, program: &str) -> bool {
+    flags_writable_with(h, program, &module_names(h))
+}
+
+/// `flags_writable` with the DLLs of the process (`module_names`).
+fn flags_writable_with(h: HANDLE, program: &str, modules: &[String]) -> bool {
     let emulated = || *ARM64_PC && image_base(h).and_then(|b| read_header(h, b)).and_then(|b| pe_machine(&b)).is_some_and(|m| m != IMAGE_FILE_MACHINE_ARM64);
-    !compiles_code(program, &module_names(h)) && !emulated()
+    !compiles_code(program, modules) && !emulated()
+}
+
+/// The graphics driver among the DLLs of a process that compiles code into writable and
+/// executable memory (see GPU_COMPILERS).
+fn gpu_compiler(modules: &[String]) -> Option<&'static str> {
+    GPU_COMPILERS.iter().map(|(d, _)| *d).find(|d| modules.iter().any(|m| m.eq_ignore_ascii_case(d)))
 }
 
 /// A region of a process's memory that a finding is about.
@@ -555,10 +627,15 @@ fn scan_process(pid: u32, dev: &DeviceMap) -> Option<ProcessFindings> {
     if let Some(f) = hollowed(h.0, &program, dev) {
         findings.push(f);
     }
-    if writable.regions > 0 && flags_writable(h.0, &program) {
-        findings.push(writable);
+    let mut gpu = None;
+    if writable.regions > 0 {
+        let modules = module_names(h.0);
+        if flags_writable_with(h.0, &program, &modules) {
+            findings.push(writable);
+            gpu = gpu_compiler(&modules);
+        }
     }
-    Some(ProcessFindings { pid, program, findings, walked })
+    Some(ProcessFindings { pid, program, findings, walked, gpu })
 }
 
 /// Why an item deserves a look: every finding does, in a comparison (when it appears) and in a
@@ -605,22 +682,31 @@ mod tests {
         let signed_by = |who: &'static str| move |_: &str| SigInfo { valid: true, signed: true, signer: who.into(), ..Default::default() };
         let unsigned = |_: &str| SigInfo::default();
         let program = r"C:\Program Files\WireGuard\wireguard.exe";
-        assert!(expected(Kind::FromMemory, program, 0, signed_by("WireGuard LLC")).is_some());
+        assert!(expected(Kind::FromMemory, program, 0, None, signed_by("WireGuard LLC")).is_some());
         // Another publisher, an invalid signature, another program: still a point of interest
-        assert!(expected(Kind::FromMemory, program, 0, signed_by("Someone Else")).is_none());
-        assert!(expected(Kind::FromMemory, program, 0, |_: &str| SigInfo { signed: true, signer: "WireGuard LLC".into(), ..Default::default() }).is_none());
-        assert!(expected(Kind::FromMemory, r"C:\Users\Bob\AppData\Local\Temp\tool.exe", 0, signed_by("WireGuard LLC")).is_none());
+        assert!(expected(Kind::FromMemory, program, 0, None, signed_by("Someone Else")).is_none());
+        assert!(expected(Kind::FromMemory, program, 0, None, |_: &str| SigInfo { signed: true, signer: "WireGuard LLC".into(), ..Default::default() }).is_none());
+        assert!(expected(Kind::FromMemory, r"C:\Users\Bob\AppData\Local\Temp\tool.exe", 0, None, signed_by("WireGuard LLC")).is_none());
         // A little writable and executable memory in a signed program; more, or unsigned: a point of interest
         let tg = r"C:\Users\Bob\AppData\Roaming\Telegram Desktop\Telegram.exe";
-        assert!(expected(Kind::Writable, tg, 64 * 1024, signed_by("Telegram FZ-LLC")).is_some_and(|w| w.contains("Telegram FZ-LLC")));
-        assert!(expected(Kind::Writable, tg, 64 * 1024 + 4096, signed_by("Telegram FZ-LLC")).is_none());
-        assert!(expected(Kind::Writable, tg, 4096, unsigned).is_none());
-        assert!(expected(Kind::Replaced, tg, 0, signed_by("Telegram FZ-LLC")).is_none());
+        assert!(expected(Kind::Writable, tg, 64 * 1024, None, signed_by("Telegram FZ-LLC")).is_some_and(|w| w.contains("Telegram FZ-LLC")));
+        assert!(expected(Kind::Writable, tg, 64 * 1024 + 4096, None, signed_by("Telegram FZ-LLC")).is_none());
+        assert!(expected(Kind::Writable, tg, 4096, None, unsigned).is_none());
+        assert!(expected(Kind::Replaced, tg, 0, None, signed_by("Telegram FZ-LLC")).is_none());
+        // Up to 1 MB in a program that draws with an OpenGL driver that compiles code, signed or not
+        let app = r"C:\Tools\viewer.exe";
+        assert!(expected(Kind::Writable, app, 128 * 1024, Some("nvoglv64.dll"), unsigned).is_some_and(|w| w.contains("NVIDIA OpenGL driver (nvoglv64.dll)")));
+        assert!(expected(Kind::Writable, app, 1024 * 1024 + 4096, Some("nvoglv64.dll"), unsigned).is_none());
+        assert!(expected(Kind::Writable, app, 128 * 1024, None, unsigned).is_none());
+        assert!(expected(Kind::FromMemory, app, 128 * 1024, Some("nvoglv64.dll"), unsigned).is_none());
+        assert_eq!(gpu_compiler(&["KERNEL32.DLL".into(), "NVOGLV64.DLL".into()]), Some("nvoglv64.dll"));
+        assert_eq!(gpu_compiler(&["KERNEL32.DLL".into(), "opengl32.dll".into()]), None);
         let mut it = group(&[ProcessFindings {
             pid: 10,
             program: program.into(),
             findings: vec![Finding { kind: Kind::FromMemory, regions: 2, bytes: 4096, addresses: vec![0x1000], detail: None }],
             walked: 1,
+            gpu: None,
         }])
         .remove(0);
         assert!(reason(&it).is_some());
@@ -653,6 +739,35 @@ mod tests {
     }
 
     #[test]
+    fn headers_of_a_renamed_program() {
+        // SizeOfHeaders 0x100: what follows the headers differs between memory and file
+        let mut memory = dll_header();
+        memory[0x80 + 24 + 60..0x80 + 24 + 64].copy_from_slice(&0x100u32.to_le_bytes());
+        let mut file = memory.clone();
+        file[0x150] = 0xCC;
+        assert!(same_headers(&memory, &file));
+        // Another program: its headers differ (TimeDateStamp)
+        let mut other = memory.clone();
+        other[0x80 + 8] ^= 1;
+        assert!(!same_headers(&memory, &other));
+        // Loaded elsewhere than the address in its file: Windows wrote it into ImageBase (64-bit)
+        let mut loaded = memory.clone();
+        loaded[0x98..0x9A].copy_from_slice(&0x20Bu16.to_le_bytes());
+        let mut file64 = loaded.clone();
+        loaded[0x98 + 24..0x98 + 32].copy_from_slice(&0x7FF7_EA65_0000u64.to_le_bytes());
+        file64[0x98 + 24..0x98 + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes());
+        assert!(same_headers(&loaded, &file64));
+        // ...but only there: the field after it differs
+        file64[0x98 + 32] ^= 1;
+        assert!(!same_headers(&loaded, &file64));
+        // A file too short to hold the PE header, or memory without a program header
+        assert!(!same_headers(&memory, &file[..0x90]));
+        let mut not_pe = memory.clone();
+        not_pe[0x80] = b'X';
+        assert!(!same_headers(&not_pe, &not_pe));
+    }
+
+    #[test]
     fn findings_become_items() {
         let program = r"C:\Windows\System32\svchost.exe".to_string();
         let mut f = Finding::new(Kind::FromMemory);
@@ -662,8 +777,8 @@ mod tests {
         let mut w = Finding::new(Kind::Writable);
         w.add(0x300000, 0x2000);
         let found = vec![
-            ProcessFindings { pid: 1200, program: program.clone(), findings: vec![f.clone(), w], walked: 300 },
-            ProcessFindings { pid: 800, program: program.to_uppercase(), findings: vec![f], walked: 200 },
+            ProcessFindings { pid: 1200, program: program.clone(), findings: vec![f.clone(), w], walked: 300, gpu: None },
+            ProcessFindings { pid: 800, program: program.to_uppercase(), findings: vec![f], walked: 200, gpu: None },
         ];
         let items = group(&found);
         assert_eq!(items.len(), 2);

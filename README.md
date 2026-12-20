@@ -73,9 +73,12 @@ from a terminal.
     replaced in memory after it started (process hollowing), memory both writable and executable
     in a program that does not compile code as it runs (.NET, Java, browsers and Electron apps are
     left out). A signed program that loads DLLs of its own from memory by design (WireGuard), or
-    that holds 64 KB or less of writable and executable memory (its own hooks), is shown but not
-    as a point of interest. Only the first kilobyte of a region is read, to recognize a program's
-    header, and the whole look is stopped after 20 s. To look at that code, "Save the code to
+    that holds 64 KB or less of writable and executable memory (its own hooks), and a program that
+    holds 1 MB or less of it while it draws with an NVIDIA or AMD OpenGL driver (which compiles code
+    into such memory), is shown but not as a point of interest. Only the first kilobyte of a region
+    is read, to recognize a program's header, and the whole look is stopped after 20 s. A program
+    whose folder was renamed after Windows first ran it is not taken for a replaced one when its
+    headers in memory are those of its file. To look at that code, "Save the code to
     files…" in the details of a finding (as administrator, `DeltaScope-cli save-memory`) writes,
     for each of its processes that still runs, every program or DLL loaded from memory (as it is in
     memory, and rebuilt in the layout of a file, which antivirus engines and disassemblers read
