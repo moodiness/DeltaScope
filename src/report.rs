@@ -9,6 +9,7 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
+use crate::byprogram::{self, ProgramChanges};
 use crate::model::{name_eq, Change, ChangeKind, CompareResult, FileEntry, RegValue, SnapshotHeader};
 use crate::rules;
 use crate::text;
@@ -115,14 +116,7 @@ pub fn write_html(r: &CompareResult, path: &str) -> io::Result<()> {
         s.push(',');
         if needs_details(c) {
             let d = text::details(c, MAX_CHILDREN);
-            match d.char_indices().nth(MAX_DETAILS) {
-                Some((cut, _)) => {
-                    s.push('"');
-                    json_escape(&mut s, &d[..cut]);
-                    s.push_str("\\n…\"");
-                }
-                None => json_str(&mut s, &d),
-            }
+            json_cut(&mut s, &d, MAX_DETAILS);
         } else {
             s.push_str("\"\"");
         }
@@ -234,6 +228,162 @@ fn yes_no(b: bool) -> &'static str {
         "yes"
     } else {
         "no"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Changes by program
+// ---------------------------------------------------------------------------------------------
+
+/// The page of the changes grouped by program; the data replaces the placeholder.
+const BY_PROGRAM_TEMPLATE: &str = include_str!("../assets/by-program-template.html");
+
+/// Writes the interactive HTML page of the changes grouped by the program that made them (the
+/// page itself hides the noise). `source` says where the changes come from.
+pub fn write_by_program_html(groups: &[ProgramChanges], source: &str, path: &str) -> io::Result<()> {
+    let (head, tail) = BY_PROGRAM_TEMPLATE
+        .split_once(PLACEHOLDER)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the page template has no data placeholder"))?;
+    let (first, last) = byprogram::time_span(groups);
+    let mut w = create(path)?;
+    let mut s = String::with_capacity(FLUSH_AT * 2);
+    s.push_str(head);
+    s.push_str("{\"source\":");
+    json_str(&mut s, source);
+    s.push_str(",\"generated\":");
+    json_str(&mut s, &minutes(win::format_filetime(win::filetime_now())));
+    s.push_str(",\"from\":");
+    json_str(&mut s, &first);
+    s.push_str(",\"to\":");
+    json_str(&mut s, &last);
+    s.push_str(",\"oneDay\":");
+    s.push_str(json_bool(first.get(..10) == last.get(..10)));
+
+    // Entry: [type, action, path, details, first, last, events, flags, reasons] (see the page)
+    let mut types: Vec<&str> = vec!["files", "registry"];
+    let mut budget = MAX_ITEMS;
+    let mut truncated = false;
+    s.push_str(",\"apps\":[");
+    for (i, g) in groups.iter().enumerate() {
+        if budget == 0 {
+            truncated = true;
+            break;
+        }
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str("{\"n\":");
+        json_str(&mut s, g.name());
+        s.push_str(",\"p\":");
+        json_str(&mut s, &g.path);
+        s.push_str(",\"pids\":[");
+        for (k, pid) in g.pids.iter().enumerate() {
+            if k > 0 {
+                s.push(',');
+            }
+            let _ = write!(s, "{}", pid);
+        }
+        s.push_str("],\"e\":[");
+        for (k, e) in g.entries.iter().take(budget).enumerate() {
+            if k > 0 {
+                s.push(',');
+            }
+            let t = match types.iter().position(|t| *t == e.category) {
+                Some(t) => t,
+                None => {
+                    types.push(&e.category);
+                    types.len() - 1
+                }
+            };
+            let _ = write!(s, "[{},{},", t, e.action as u8);
+            json_str(&mut s, &e.path);
+            s.push(',');
+            json_cut(&mut s, &e.details, MAX_DETAILS);
+            s.push(',');
+            json_str(&mut s, &e.first);
+            s.push(',');
+            json_str(&mut s, &e.last);
+            let flags = u8::from(e.noise) | u8::from(e.poi) << 1 | u8::from(e.shared) << 2 | u8::from(e.probably) << 3;
+            let _ = write!(s, ",{},{},", e.events, flags);
+            json_cut(&mut s, &e.reasons.join("\n"), MAX_DETAILS);
+            s.push(']');
+            if s.len() >= FLUSH_AT {
+                w.write_all(s.as_bytes())?;
+                s.clear();
+            }
+        }
+        truncated |= g.entries.len() > budget;
+        budget = budget.saturating_sub(g.entries.len());
+        s.push_str("]}");
+    }
+    s.push_str("],\"types\":[");
+    for (i, t) in types.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        json_str(&mut s, rules::label(t));
+    }
+    s.push_str("],\"truncated\":");
+    s.push_str(json_bool(truncated));
+    s.push('}');
+    s.push_str(tail);
+    w.write_all(s.as_bytes())?;
+    w.flush()
+}
+
+/// Writes the changes grouped by program as CSV: one line per program and item.
+pub fn write_by_program_csv(groups: &[ProgramChanges], path: &str) -> io::Result<()> {
+    let mut w = create(path)?;
+    w.write_all(
+        "\u{feff}Program,Program path,Process IDs,Type,Action,Path,Details,First seen,Last seen,Events,Noise,Point of interest,Reason,Several programs,Program guessed\r\n"
+            .as_bytes(),
+    )?;
+    let mut line = String::with_capacity(1024);
+    for g in groups {
+        let pids = g.pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" ");
+        for e in &g.entries {
+            line.clear();
+            let events = e.events.to_string();
+            let reasons = e.reasons.join("; ");
+            let fields: [&str; 15] = [
+                g.name(),
+                &g.path,
+                &pids,
+                rules::label(&e.category),
+                e.action.label(),
+                &e.path,
+                &e.details,
+                &e.first,
+                &e.last,
+                &events,
+                yes_no(e.noise),
+                yes_no(e.poi),
+                &reasons,
+                yes_no(e.shared),
+                yes_no(e.probably),
+            ];
+            for (i, f) in fields.into_iter().enumerate() {
+                if i > 0 {
+                    line.push(',');
+                }
+                csv_field(&mut line, f);
+            }
+            line.push_str("\r\n");
+            w.write_all(line.as_bytes())?;
+        }
+    }
+    w.flush()
+}
+
+/// JSON string literal of at most `max` characters ("…" marks the cut).
+fn json_cut(out: &mut String, s: &str, max: usize) {
+    match s.char_indices().nth(max) {
+        Some((cut, _)) => {
+            out.push('"');
+            json_escape(out, &s[..cut]);
+            out.push_str("\\n…\"");
+        }
+        None => json_str(out, s),
     }
 }
 
@@ -606,6 +756,46 @@ mod tests {
     #[test]
     fn template_has_one_placeholder() {
         assert_eq!(TEMPLATE.matches(PLACEHOLDER).count(), 1);
+        assert_eq!(BY_PROGRAM_TEMPLATE.matches(PLACEHOLDER).count(), 1);
+    }
+
+    #[test]
+    fn page_of_changes_by_program() {
+        use crate::byprogram::{group, Action, Seen};
+        let s = |action, category: &str, path: &str, program: &str| Seen {
+            time: "2026-12-20 20:43:24".into(),
+            action,
+            category: category.into(),
+            path: path.into(),
+            details: "</script><b>".into(),
+            noise: false,
+            poi: category == "services",
+            reason: String::new(),
+            count: 2,
+            program: program.into(),
+        };
+        let changes = [
+            s(Action::Created, "files", r"C:\a.txt", r"C:\x.exe (process 9)"),
+            s(Action::Deleted, "services", "Svc", r"C:\x.exe (process 9)"),
+            s(Action::Modified, "registry", r"HKCU\K", ""),
+        ];
+        let groups = group(changes, &Default::default());
+        let dir = std::env::temp_dir().join(format!("deltascope-report-byprogram-{}", std::process::id()));
+        let html = dir.join("p.html").to_string_lossy().to_string();
+        let csv = dir.join("p.csv").to_string_lossy().to_string();
+        write_by_program_html(&groups, "Test", &html).unwrap();
+        write_by_program_csv(&groups, &csv).unwrap();
+        let page = fs::read_to_string(&html).unwrap();
+        assert!(!page.contains(PLACEHOLDER));
+        assert!(!page.contains("</script><b>") && page.contains("\\u003c/script>\\u003cb>"));
+        assert!(page.contains(r#""apps":[{"n":"x.exe","p":"C:\\x.exe","pids":[9],"e":[[0,0,"C:\\a.txt","#));
+        assert!(page.contains(r#"[2,3,"Svc","#) && page.contains(r#""types":["Files and folders","Registry","Services"]"#));
+        assert!(page.contains(r#"{"n":"(program not traced)","#) && page.contains(r#""oneDay":true"#));
+        let lines: Vec<String> = fs::read_to_string(&csv).unwrap().lines().map(String::from).collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[1].starts_with(r#""x.exe","C:\x.exe","9","Files and folders","Created","C:\a.txt","#), "{}", lines[1]);
+        assert!(lines[2].contains(r#""Services","Deleted","Svc","#) && lines[2].contains(r#","2","no","yes","","no","no""#), "{}", lines[2]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

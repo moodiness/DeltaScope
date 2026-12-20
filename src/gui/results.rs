@@ -5,7 +5,7 @@ use eframe::egui::{self, RichText};
 use super::changes::{self, Counts, DetailAction, Filters, ProgramBox, Row, TableAction};
 use super::{accent, card, driver_list, flag_color, open_file, App};
 use crate::model::{Change, CompareResult};
-use crate::{compare, report, settings, text, undo, win};
+use crate::{byprogram, compare, report, settings, text, undo, win};
 
 pub struct ResultsView {
     pub res: CompareResult,
@@ -18,7 +18,7 @@ pub struct ResultsView {
     counts: Counts,
     selected: Option<usize>,
     noise_dialog: Option<String>,
-    /// Some changes name the program that made them (a recording).
+    /// Some changes name the program that made them (a recording or the background log).
     programs: bool,
     /// The changes are on this PC: their places can be opened, their files brought back
     here: bool,
@@ -148,6 +148,39 @@ fn save_dialog(title: &str, name: &str, filter: (&str, &[&str])) -> Option<Strin
         .map(|p| p.to_string_lossy().to_string())
 }
 
+/// Shared by the live monitor and comparison results. Group only after a file is chosen.
+/// Both formats keep the program filter and let the reader decide whether to include noise.
+pub(super) fn export_by_program(
+    ui: &mut egui::Ui,
+    changes: impl Iterator<Item = byprogram::Seen>,
+    programs: &crate::program_filter::ProgramFilter,
+    source: impl FnOnce() -> String,
+) -> Option<Result<String, String>> {
+    ui.separator();
+    for (ext, kind) in [("html", "HTML"), ("csv", "CSV")] {
+        if ui
+            .button(format!("Changes by program, {}…", kind))
+            .on_hover_text("Group changes by the program that made them. Programs are traced when watching as administrator.")
+            .clicked()
+        {
+            ui.close();
+            let name = format!("DeltaScope by program {}.{}", win::format_filetime_compact(win::filetime_now()), ext);
+            let f = save_dialog("Save the changes by program", &name, (kind, &[ext]))?;
+            let groups = byprogram::group(changes, programs);
+            let result = if ext == "csv" {
+                report::write_by_program_csv(&groups, &f)
+            } else {
+                report::write_by_program_html(&groups, &source(), &f)
+            };
+            if result.is_ok() && ext == "html" {
+                let _ = open_file(&f);
+            }
+            return Some(result.map(|_| f).map_err(|e| e.to_string()));
+        }
+    }
+    None
+}
+
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let Some(v) = app.results.as_mut() else {
         ui.add_space(60.0);
@@ -268,6 +301,12 @@ pub fn view(v: &mut ResultsView, ui: &mut egui::Ui, header: bool) -> Option<Resu
                                     .map_err(|e| e.to_string()),
                             );
                         }
+                    }
+                }
+                if v.programs {
+                    let changes = v.res.changes.iter().map(byprogram::Seen::of_change);
+                    if let Some(result) = export_by_program(ui, changes, v.filters.programs(), || format!("{} → {}", v.res.a.name, v.res.b.name)) {
+                        msg = Some(result);
                     }
                 }
             });

@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Changes by program · DeltaScope</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1f2328; --muted: #5f6b7a; --line: #e1e4e8; --hover: #f0f3f6;
+    --add: #1a7f37; --mod: #0b62c4; --del: #c4251c; --warn: #8a5a00; --warnbg: #fff6d6; --accent: #0b62c4;
+    --poi: #c4251c; --poibg: #fdecea; --tag: #eceef1;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1216; --panel: #171b21; --text: #e6e9ee; --muted: #98a2ae; --line: #2a3038; --hover: #1e242c;
+      --add: #4cc469; --mod: #6cb2ff; --del: #ff6b61; --warn: #e3b341; --warnbg: #33290c; --accent: #6cb2ff;
+      --poi: #ff6b61; --poibg: #3b1f1f; --tag: #2a3038;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+  header { padding: 22px 28px 4px; }
+  h1 { font-size: 20px; margin: 0 0 2px; font-weight: 600; }
+  .muted { color: var(--muted); }
+  .note { color: var(--muted); max-width: 1100px; margin: 6px 0 0; }
+  .warnings { margin-top: 10px; padding: 9px 13px; background: var(--warnbg); color: var(--warn); border-radius: 6px; }
+  .toolbar { position: sticky; top: 0; z-index: 2; background: var(--bg); padding: 10px 28px; display: flex; gap: 8px 16px;
+             flex-wrap: wrap; align-items: center; border-bottom: 1px solid var(--line); }
+  .toolbar input[type=search] { width: 340px; max-width: 100%; padding: 6px 9px; border: 1px solid var(--line); border-radius: 6px;
+                                background: var(--panel); color: var(--text); font: inherit; }
+  .toolbar button { padding: 5px 11px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--text);
+                    cursor: pointer; font: inherit; }
+  .toolbar button:hover { background: var(--hover); }
+  .group { display: flex; gap: 10px; align-items: center; }
+  main { padding: 14px 28px 40px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border-bottom: 1px solid var(--line); padding: 4px 8px; text-align: left; vertical-align: top; }
+  th { background: var(--hover); font-weight: 600; }
+  #summary { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; margin-bottom: 22px; }
+  #summary td.n, #summary th.n { text-align: right; font-variant-numeric: tabular-nums; width: 74px; }
+  #summary a { color: var(--accent); text-decoration: none; cursor: pointer; }
+  #summary a:hover { text-decoration: underline; }
+  #summary tr.poi td:first-child a { color: var(--poi); font-weight: 600; }
+  details { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; margin: 0 0 10px; }
+  details[open] { padding-bottom: 6px; }
+  summary { padding: 8px 12px; cursor: pointer; border-radius: 8px; }
+  summary:hover { background: var(--hover); }
+  summary .path { color: var(--muted); font: 12px "Cascadia Mono", Consolas, monospace; margin-left: 8px; word-break: break-all; }
+  summary .count { margin-left: 8px; color: var(--muted); }
+  .flag { display: inline-block; padding: 0 6px; border-radius: 4px; font-size: 12px; margin-left: 6px; background: var(--tag); color: var(--muted);
+          font-family: "Segoe UI", system-ui, sans-serif; font-weight: normal; }
+  .flag.poi { background: var(--poibg); color: var(--poi); font-weight: 600; }
+  .pids { color: var(--muted); margin: 6px 12px; font-size: 12px; }
+  .entries td.p { font: 12px/1.5 "Cascadia Mono", Consolas, monospace; word-break: break-all; }
+  .entries td.d { color: var(--muted); font-size: 12px; word-break: break-word; max-width: 460px; white-space: pre-wrap; }
+  .entries td.t { white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--muted); font-size: 12px; }
+  .entries td.n { text-align: right; color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .entries tr.sub td { background: var(--hover); font-weight: 600; }
+  .entries tr.sub td .a0 { color: var(--add); } .entries tr.sub td .a1 { color: var(--mod); }
+  .entries tr.sub td .a2 { color: var(--mod); } .entries tr.sub td .a3 { color: var(--del); }
+  .entries tr.poi td.p { color: var(--poi); font-weight: 600; }
+  .entries tr.noise td { opacity: .6; }
+  .more { color: var(--muted); padding: 6px 12px; }
+  .more button { margin-left: 8px; padding: 2px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--text); cursor: pointer; font: inherit; }
+  .empty { color: var(--muted); padding: 20px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Changes by program</h1>
+  <div class="muted" id="meta"></div>
+  <p class="note">For each program, the files and folders, registry keys and values and system items it created, modified, renamed or deleted.
+  Repeated changes to one item are merged into one line, with the number of events. DeltaScope names the program behind each change
+  when it watches as administrator: the other changes are under “(program not traced)”. A change made by several programs is listed under each of them.</p>
+  <div class="warnings" id="truncated" hidden></div>
+</header>
+<div class="toolbar">
+  <input type="search" id="q" placeholder="Search a path, a detail or a program" autocomplete="off">
+  <label><input type="checkbox" id="noise" checked> Hide noise</label>
+  <span class="group"><label><input type="checkbox" id="g0" checked> Files</label><label><input type="checkbox" id="g1" checked> Registry</label><label><input type="checkbox" id="g2" checked> Other system items</label></span>
+  <span class="group"><label><input type="checkbox" id="a0" checked> Created</label><label><input type="checkbox" id="a1" checked> Modified</label><label><input type="checkbox" id="a2" checked> Renamed</label><label><input type="checkbox" id="a3" checked> Deleted</label></span>
+  <button id="expand">Expand all</button><button id="collapse">Collapse all</button>
+  <span class="muted" id="shown"></span>
+</div>
+<main>
+  <table id="summary">
+    <thead>
+      <tr><th rowspan="2">Program</th><th colspan="4">Files and folders</th><th colspan="3">Registry</th><th rowspan="2" class="n">Other system items</th><th rowspan="2" class="n">Points of interest</th></tr>
+      <tr><th class="n">Created</th><th class="n">Modified</th><th class="n">Renamed</th><th class="n">Deleted</th><th class="n">Created</th><th class="n">Modified</th><th class="n">Deleted</th></tr>
+    </thead>
+    <tbody id="sumbody"></tbody>
+  </table>
+  <div id="apps"></div>
+</main>
+<script>
+"use strict";
+// {source, generated, from, to, oneDay, truncated, types: [label], apps: [{n: name, p: path, pids, e: entries}]}
+// Entry: [type index (0 files, 1 registry, others system items), action (0 created, 1 modified, 2 renamed, 3 deleted),
+//         path, details, first seen, last seen, events, flags, reasons]
+const D = /*DATA*/null;
+const ACTIONS = ["Created", "Modified", "Renamed", "Deleted"];
+const NOISE = 1, POI = 2, SHARED = 4, PROBABLY = 8;
+const COLS = [[0, 0], [0, 1], [0, 2], [0, 3], [1, 0], [1, 1], [1, 3]];
+// Rows drawn at once in one program's list; more on request
+const PAGE = 2000;
+const $ = (id) => document.getElementById(id);
+const open = new Set();
+const limit = new Map();
+let shown = [];
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined && text !== null) e.textContent = text;
+  return e;
+}
+
+function plural(n, word) {
+  return n.toLocaleString("en-US") + " " + word + (n === 1 ? "" : "s");
+}
+
+function group(e) {
+  return e[0] < 2 ? e[0] : 2;
+}
+
+function when(e) {
+  const f = e[4], l = e[5];
+  if (!f) return "";
+  const cut = (t) => (D.oneDay ? t.slice(11) : t);
+  return f === l ? cut(f) : cut(f) + " → " + cut(l);
+}
+
+// The switches, read once per drawing
+let sw = null;
+
+function switches() {
+  return { noise: $("noise").checked, g: [0, 1, 2].map((g) => $("g" + g).checked), a: [0, 1, 2, 3].map((a) => $("a" + a).checked) };
+}
+
+function kept(e, withNoise) {
+  if (!withNoise && sw.noise && e[7] & NOISE) return false;
+  return sw.g[group(e)] && sw.a[e[1]];
+}
+
+function matches(e, q) {
+  return e[2].toLowerCase().includes(q) || e[3].toLowerCase().includes(q) || e[8].toLowerCase().includes(q) || D.types[e[0]].toLowerCase().includes(q);
+}
+
+function fill(det, i) {
+  const es = shown[i] || [];
+  while (det.lastChild && det.lastChild.tagName !== "SUMMARY" && !det.lastChild.classList.contains("pids")) det.removeChild(det.lastChild);
+  if (!det.open) return;
+  const max = limit.get(i) || PAGE;
+  const table = el("table", "entries");
+  const head = el("tr");
+  for (const h of ["When", "Path", "Details", "Events"]) head.appendChild(el("th", "", h));
+  table.appendChild(head);
+  let current = "";
+  for (const e of es.slice(0, max)) {
+    const g = e[0] + "/" + e[1];
+    if (g !== current) {
+      current = g;
+      const n = es.filter((x) => x[0] === e[0] && x[1] === e[1]).length;
+      const r = el("tr", "sub");
+      const c = el("td");
+      c.colSpan = 4;
+      c.appendChild(document.createTextNode(D.types[e[0]] + " · "));
+      c.appendChild(el("span", "a" + e[1], ACTIONS[e[1]]));
+      c.appendChild(document.createTextNode(" (" + n.toLocaleString("en-US") + ")"));
+      r.appendChild(c);
+      table.appendChild(r);
+    }
+    const r = el("tr", (e[7] & POI ? "poi " : "") + (e[7] & NOISE ? "noise" : ""));
+    const t = el("td", "t", when(e));
+    if (e[4]) t.title = e[4] === e[5] ? e[4] : e[4] + " → " + e[5];
+    r.appendChild(t);
+    const p = el("td", "p", e[2]);
+    if (e[7] & POI) p.appendChild(el("span", "flag poi", "point of interest"));
+    if (e[7] & NOISE) p.appendChild(el("span", "flag", "noise"));
+    if (e[7] & SHARED) p.appendChild(el("span", "flag", "several programs"));
+    if (e[7] & PROBABLY) p.appendChild(el("span", "flag", "program guessed"));
+    if (e[8]) p.title = e[8];
+    r.appendChild(p);
+    r.appendChild(el("td", "d", e[3]));
+    r.appendChild(el("td", "n", e[6] > 1 ? "×" + e[6].toLocaleString("en-US") : ""));
+    table.appendChild(r);
+  }
+  det.appendChild(table);
+  if (es.length > max) {
+    const more = el("div", "more", plural(es.length - max, "more item") + " not drawn.");
+    const b = el("button", "", "Show " + Math.min(PAGE, es.length - max).toLocaleString("en-US") + " more");
+    b.addEventListener("click", () => {
+      limit.set(i, max + PAGE);
+      fill(det, i);
+    });
+    more.appendChild(b);
+    det.appendChild(more);
+  }
+}
+
+function render() {
+  const q = $("q").value.trim().toLowerCase();
+  const sum = $("sumbody"), box = $("apps");
+  sum.textContent = "";
+  box.textContent = "";
+  shown = [];
+  sw = switches();
+  let total = 0, apps = 0, noise = 0;
+  D.apps.forEach((app, i) => {
+    const appHit = q !== "" && (app.n + " " + app.p).toLowerCase().includes(q);
+    const found = q === "" || appHit ? app.e : app.e.filter((e) => matches(e, q));
+    const es = found.filter((e) => kept(e, false));
+    if (sw.noise) noise += found.filter((e) => e[7] & NOISE && kept(e, true)).length;
+    shown[i] = es;
+    if (!es.length) return;
+    apps++;
+    total += es.length;
+    const pois = es.filter((e) => e[7] & POI).length;
+
+    const tr = el("tr", pois ? "poi" : "");
+    const td = el("td");
+    const a = el("a", "", app.n);
+    a.title = app.p;
+    a.addEventListener("click", () => {
+      open.add(i);
+      const d = $("app-" + i);
+      d.open = true;
+      d.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+    td.appendChild(a);
+    tr.appendChild(td);
+    for (const [g, act] of COLS) {
+      const n = es.filter((e) => group(e) === g && e[1] === act).length;
+      tr.appendChild(el("td", "n", n ? n.toLocaleString("en-US") : ""));
+    }
+    const other = es.filter((e) => group(e) === 2).length;
+    tr.appendChild(el("td", "n", other ? other.toLocaleString("en-US") : ""));
+    tr.appendChild(el("td", "n", pois ? pois.toLocaleString("en-US") : ""));
+    sum.appendChild(tr);
+
+    const det = el("details");
+    det.id = "app-" + i;
+    det.open = open.has(i);
+    det.addEventListener("toggle", () => {
+      if (det.open) open.add(i);
+      else open.delete(i);
+      fill(det, i);
+    });
+    const s = el("summary");
+    s.appendChild(el("b", "", app.n));
+    if (app.p !== app.n) s.appendChild(el("span", "path", app.p));
+    s.appendChild(el("span", "count", plural(es.length, "item")));
+    if (pois) s.appendChild(el("span", "flag poi", plural(pois, "point") + " of interest"));
+    det.appendChild(s);
+    if (app.pids.length) det.appendChild(el("div", "pids", (app.pids.length === 1 ? "Process ID: " : "Process IDs: ") + app.pids.join(", ")));
+    box.appendChild(det);
+    if (det.open) fill(det, i);
+  });
+  if (!apps) box.appendChild(el("p", "empty", "Nothing matches these filters."));
+  $("shown").textContent = plural(total, "item") + " from " + plural(apps, "program") + (noise ? " (" + noise.toLocaleString("en-US") + " more hidden as noise)" : "");
+}
+
+{
+  const items = D.apps.reduce((n, a) => n + a.e.length, 0);
+  const span = D.from ? (D.from === D.to ? D.from : D.from + " → " + (D.oneDay ? D.to.slice(11) : D.to)) : "";
+  $("meta").textContent = [D.source, span, plural(items, "item") + " from " + plural(D.apps.length, "program"), "made " + D.generated].filter((x) => x).join("  ·  ");
+  if (D.truncated) {
+    $("truncated").hidden = false;
+    $("truncated").textContent = "There were too many changes for one page: only the first " + plural(items, "item") + " are listed. The CSV export lists them all.";
+  }
+}
+let timer = 0;
+$("q").addEventListener("input", () => {
+  clearTimeout(timer);
+  timer = setTimeout(render, 200);
+});
+for (const id of ["noise", "g0", "g1", "g2", "a0", "a1", "a2", "a3"]) $(id).addEventListener("change", render);
+$("expand").addEventListener("click", () => {
+  D.apps.forEach((_, i) => open.add(i));
+  document.querySelectorAll("#apps details").forEach((d) => (d.open = true));
+});
+$("collapse").addEventListener("click", () => {
+  open.clear();
+  document.querySelectorAll("#apps details").forEach((d) => (d.open = false));
+});
+render();
+</script>
+</body>
+</html>

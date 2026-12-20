@@ -142,24 +142,27 @@ impl Window {
     }
 }
 
-/// The log files of `dir` ("2026-12-20.csv") whose day overlaps the window, oldest first. The
-/// network history kept in the same folder has other names.
-fn day_files(dir: &Path, window: &Window) -> Vec<PathBuf> {
+/// Days with a background log, oldest first. The network history uses different file names.
+pub(crate) fn days(dir: &Path) -> Vec<String> {
     let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
-    let mut v: Vec<(String, PathBuf)> = rd
+    let mut v: Vec<String> = rd
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
-            let day = name.strip_suffix(".csv").filter(|d| is_day(d) && window.has_day(d))?;
-            Some((day.to_string(), e.path()))
+            let day = name.strip_suffix(".csv").filter(|d| is_day(d))?;
+            e.path().is_file().then(|| day.to_string())
         })
         .collect();
     v.sort();
-    v.into_iter().map(|(_, p)| p).collect()
+    v
+}
+
+fn day_files(dir: &Path, window: &Window) -> Vec<PathBuf> {
+    days(dir).into_iter().filter(|d| window.has_day(d)).map(|d| dir.join(format!("{}.csv", d))).collect()
 }
 
 /// "2026-12-20"
-fn is_day(s: &str) -> bool {
+pub(crate) fn is_day(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 10 && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() })
 }
@@ -229,8 +232,6 @@ impl Seen {
 /// covers. None when it has no row in the window. A file that cannot be read is left out.
 fn read(files: &[PathBuf], window: &Window, wanted: &mut HashMap<String, Seen>, p: &ScanProgress) -> Option<(String, String)> {
     let mut covers: Option<(String, String)> = None;
-    let mut buf = Vec::new();
-    let mut fields = Vec::new();
     for path in files {
         if p.cancelled() {
             break;
@@ -238,16 +239,12 @@ fn read(files: &[PathBuf], window: &Window, wanted: &mut HashMap<String, Seen>, 
         let Ok(f) = fs::File::open(path) else { continue };
         let mut records = Records::new(BufReader::new(f));
         // The header names the columns: older or newer logs may have others
-        if !records.next(&mut buf) {
-            continue;
-        }
-        let header = String::from_utf8_lossy(&buf);
-        let Some(n) = split(header.strip_prefix('\u{feff}').unwrap_or(&header), &mut fields) else { continue };
-        let column = |name: &str| fields[..n].iter().position(|f| f == name);
+        let Ok(Some(header)) = records.next() else { continue };
+        let n = header.len();
+        let column = |name: &str| header.iter().position(|f| f == name);
         let (Some(ti), Some(ci), Some(pi), Some(gi)) = (column(TIME), column(CATEGORY), column(PATH), column(COLUMN_PROGRAM)) else { continue };
-        while records.next(&mut buf) {
-            let record = String::from_utf8_lossy(&buf);
-            if split(&record, &mut fields) != Some(n) {
+        while let Ok(Some(fields)) = records.next() {
+            if fields.len() != n {
                 continue;
             }
             let time = fields[ti].as_str();
@@ -276,27 +273,30 @@ fn read(files: &[PathBuf], window: &Window, wanted: &mut HashMap<String, Seen>, 
     covers
 }
 
-/// The records of a CSV file, one by one.
-struct Records<R> {
+/// CSV records shared by snapshot comparisons and the reports grouped by program.
+pub(crate) struct Records<R> {
     r: R,
+    buf: Vec<u8>,
+    fields: Vec<String>,
     /// A line read ahead that starts the next record.
     ahead: Vec<u8>,
 }
 
 impl<R: BufRead> Records<R> {
-    fn new(r: R) -> Records<R> {
-        Records { r, ahead: Vec::new() }
+    pub(crate) fn new(r: R) -> Records<R> {
+        Records { r, buf: Vec::new(), fields: Vec::new(), ahead: Vec::new() }
     }
 
     /// Reads the next record into `buf`: one line, or several when a quoted field holds a line
     /// break (an odd number of quotes so far). A line that starts with a quote and a digit starts
     /// a row (its time) and never continues a field, where a quote is doubled: an unclosed quote
-    /// (a line cut short) then spoils only its own record. False at the end of the file.
-    fn next(&mut self, buf: &mut Vec<u8>) -> bool {
+    /// (a line cut short) then spoils only its own record. A malformed record has no fields.
+    pub(crate) fn next(&mut self) -> std::io::Result<Option<&[String]>> {
+        let buf = &mut self.buf;
         buf.clear();
         if self.ahead.is_empty() {
-            if !matches!(self.r.read_until(b'\n', buf), Ok(n) if n > 0) {
-                return false;
+            if self.r.read_until(b'\n', buf)? == 0 {
+                return Ok(None);
             }
         } else {
             std::mem::swap(buf, &mut self.ahead);
@@ -304,8 +304,7 @@ impl<R: BufRead> Records<R> {
         let mut quotes = buf.iter().filter(|&&b| b == b'"').count();
         while quotes % 2 == 1 && buf.len() <= MAX_RECORD {
             self.ahead.clear();
-            if !matches!(self.r.read_until(b'\n', &mut self.ahead), Ok(n) if n > 0) {
-                self.ahead.clear();
+            if self.r.read_until(b'\n', &mut self.ahead)? == 0 {
                 break;
             }
             if self.ahead.first() == Some(&b'"') && self.ahead.get(1).is_some_and(u8::is_ascii_digit) {
@@ -314,7 +313,9 @@ impl<R: BufRead> Records<R> {
             quotes += self.ahead.iter().filter(|&&b| b == b'"').count();
             buf.append(&mut self.ahead);
         }
-        true
+        let text = String::from_utf8_lossy(buf);
+        let n = split(text.strip_prefix('\u{feff}').unwrap_or(&text), &mut self.fields).unwrap_or_default();
+        Ok(Some(&self.fields[..n]))
     }
 }
 
@@ -371,14 +372,10 @@ mod tests {
     use std::io::Cursor;
 
     fn records(data: &str) -> Vec<Vec<String>> {
-        let mut r = Records::new(Cursor::new(data.as_bytes().to_vec()));
-        let (mut buf, mut fields, mut out) = (Vec::new(), Vec::new(), Vec::new());
-        while r.next(&mut buf) {
-            let s = String::from_utf8_lossy(&buf).to_string();
-            match split(s.strip_prefix('\u{feff}').unwrap_or(&s), &mut fields) {
-                Some(n) => out.push(fields[..n].to_vec()),
-                None => out.push(vec!["(malformed)".to_string()]),
-            }
+        let mut r = Records::new(Cursor::new(data.as_bytes()));
+        let mut out = Vec::new();
+        while let Some(fields) = r.next().unwrap() {
+            out.push(if fields.is_empty() { vec!["(malformed)".to_string()] } else { fields.to_vec() });
         }
         out
     }

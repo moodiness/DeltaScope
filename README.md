@@ -291,6 +291,11 @@ from a terminal.
   which hours the log covers: changes made while the watch was not running name no program. A
   folder or key added or deleted whole is named only when the watch logged the folder or key
   itself.
+- **Changes by program** groups the files, folders, registry keys, values and system items each
+  program created, modified, renamed or deleted. Repeated changes to the same item appear on one
+  line with a count and the first and last times seen. Use **Export** in the live monitor or in
+  results that name programs to save an interactive HTML report or a CSV file. **Logs by program…**
+  opens the same report for one or more daily logs or CSV exports of the live monitor.
 - **Recording an installation**: "Record an installation" (or `DeltaScope-cli record setup.exe`)
   takes a snapshot, runs the program, waits for it and every program it starts, takes another
   snapshot and shows what changed. As administrator, changes made meanwhile by other programs are
@@ -449,6 +454,9 @@ DeltaScope-cli network --duration 60
 DeltaScope-cli network-log --days
 DeltaScope-cli network-log 2026-12-18 --find chrome
 DeltaScope-cli monitor --log changes.csv
+DeltaScope-cli monitor --by-program programs.html
+DeltaScope-cli by-program --html latest.html
+DeltaScope-cli by-program 2026-12-18 changes.csv --csv by-program.csv --find setup
 DeltaScope-cli monitor --program setup.exe --program msiexec.exe
 DeltaScope-cli monitor --reads --program setup.exe
 DeltaScope-cli record "C:\Downloads\setup.exe"
@@ -481,6 +489,13 @@ files are listed, the most read first, with bytes, reads, first and last time.
 each program, busiest first, with its hosts, and the programs seen on the network for the first
 time that day. `--days` lists the days kept, `--find` keeps the programs and hosts that contain a
 text.
+
+`by-program` reads the latest background log by default. Give it dates, CSV files from **Export**
+or `monitor --log`, or a mix of both. Use `--find` to filter by program path and `--verbose` to
+list items in the terminal. The terminal hides noise unless you pass `--include-noise`. The HTML
+report has a noise switch and the CSV marks noise in its own column. For a report directly from
+`monitor`, `record` or `compare`, add `--by-program programs.html`. Changes without a known program
+appear under “(program not traced)”.
 
 `compare` takes `--program` and `--hide-program` as `monitor` does, for the changes whose program
 the background watch's log names. `save-memory` (as administrator) takes process IDs or program
@@ -589,7 +604,8 @@ of the accounts they give), and which root is the EFI system partition. DeltaSco
 refuse format 6 snapshots; 1.5.0 reads every older format, whose snapshots have no permissions, so
 none are compared. Format 5 (1.0.0 to 1.4) has the layout of format 4. The development versions
 that came before 1.0.0, numbered 2.0 to 2.5, wrote formats 2 to 4: their snapshots are still read
-and compared.
+and compared. The separate 2.6 build also writes format 4. When comparing it with format 6,
+DeltaScope leaves out permissions and categories that 2.6 did not record.
 Format 4 (2.4 and 2.5) added how far each file's creation date was set back and when each
 registry key last changed, and a snapshot also keeps the facts of the programs its system items
 start or load, the programs run and the important events. Format 3 added the NTFS file IDs and

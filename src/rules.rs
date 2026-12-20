@@ -147,6 +147,23 @@ pub fn label(id: &str) -> &str {
     }
 }
 
+/// The id of a category from its label, as the exports write it ("Files and folders" -> "files"),
+/// or the label itself when no category has it.
+pub fn id_of_label(text: &str) -> String {
+    let l = text.trim();
+    if l.eq_ignore_ascii_case(label("monitor")) {
+        return "monitor".into();
+    }
+    CATEGORIES.iter().find(|c| c.1.eq_ignore_ascii_case(l) || c.0 == l).map_or(l, |c| c.0).to_string()
+}
+
+/// The categories among `ids`, once each, in display order (then any other by name).
+pub fn in_display_order<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut v: Vec<&str> = ids.into_iter().collect::<std::collections::BTreeSet<&str>>().into_iter().collect();
+    v.sort_by_cached_key(|id| (index_of(id), *id));
+    v
+}
+
 /// A category's label inside a sentence: "scheduled tasks", "loaded DLLs", "files hidden from
 /// Windows". Names and acronyms keep their capitals: "BITS jobs", "Windows updates".
 pub fn in_sentence(label: &str) -> String {
@@ -1114,6 +1131,19 @@ pub fn is_under_windows(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn categories_in_display_order() {
+        assert_eq!(in_display_order(["srum", "zzz", "files", "filters", "files", "events"]), ["files", "filters", "srum", "events", "zzz"]);
+        assert_eq!(label("shellbags"), "Folders opened");
+        assert_eq!(label("zzz"), "zzz");
+        for (id, l) in CATEGORIES {
+            assert_eq!(id_of_label(l), *id);
+        }
+        assert_eq!(id_of_label(" registry "), "registry");
+        assert_eq!(id_of_label("Monitor messages"), "monitor");
+        assert_eq!(id_of_label("Something new"), "Something new");
+    }
 
     #[test]
     fn alert_rules_match_files_and_keys() {
