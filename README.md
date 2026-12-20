@@ -75,7 +75,16 @@ from a terminal.
     left out). A signed program that loads DLLs of its own from memory by design (WireGuard), or
     that holds 64 KB or less of writable and executable memory (its own hooks), is shown but not
     as a point of interest. Only the first kilobyte of a region is read, to recognize a program's
-    header, and the whole look is stopped after 20 s. The saved credentials of Credential Manager
+    header, and the whole look is stopped after 20 s. To look at that code, "Save the code to
+    files…" in the details of a finding (as administrator, `DeltaScope-cli save-memory`) writes,
+    for each of its processes that still runs, every program or DLL loaded from memory (as it is in
+    memory, and rebuilt in the layout of a file, which antivirus engines and disassemblers read
+    like the original), the program found at the image base of a hollowed process, and its writable
+    and executable memory, with "Saved code.txt" listing each file with its address, size and
+    SHA-256 (256 MB per file, 1 GB and 200 files per process at most; unreadable pages are written
+    as zeros). Code downloaded over an encrypted connection cannot be read off the network, but
+    once received it is in clear in the memory of the program that runs it. Antivirus software may
+    delete these files as soon as they are written. The saved credentials of Credential Manager
     (target, type, user name, how long they are kept, when last written; never the password). The
     WSL distributions of each account (version, folder, state, default user, virtual disk) and,
     with the option "Read the files of WSL distributions (starts them)" (off by default,
@@ -256,6 +265,12 @@ from a terminal.
   only the changes of chosen programs, or hide them: type them in "Filter by program" (a name such
   as `setup` or `setup.exe`, `*` and `?` as wildcards, a folder or a process number; a minus sign
   hides: `-svchost.exe`), or right-click a change. Reports then say which programs were kept.
+  A comparison of two snapshots of this PC names them too for the changes the background watch saw
+  between them (from its log, see below): all the programs that changed a file, key or value, the
+  most recent first, with the time of the last change ("Changed at"). The note above the list says
+  which hours the log covers: changes made while the watch was not running name no program. A
+  folder or key added or deleted whole is named only when the watch logged the folder or key
+  itself.
 - **Recording an installation**: "Record an installation" (or `DeltaScope-cli record setup.exe`)
   takes a snapshot, runs the program, waits for it and every program it starts, takes another
   snapshot and shows what changed. As administrator, changes made meanwhile by other programs are
@@ -278,6 +293,8 @@ from a terminal.
 - **Watching in the background**, from an icon in the notification area: a log of the changes per
   day (30 days kept), copies of new files, a notification for each point of interest, and a
   snapshot each day (the last 7 kept). It can start with Windows (an option, for your account only).
+  Its log also names the programs behind the changes of a comparison of two snapshots taken while
+  it ran, the daily snapshots included.
 - **Renames and moves**: a file or folder that was renamed or moved is one change ("Renamed from",
   "Moved from"), not a deletion plus an addition, empty folders included; a moved folder also lists
   what changed inside it. On NTFS, files and folders are followed by their file ID, which a rename
@@ -391,6 +408,7 @@ DeltaScope-cli snap "After install"
 DeltaScope-cli compare previous latest --html report.html
 DeltaScope-cli compare latest now
 DeltaScope-cli compare previous latest --diffs
+DeltaScope-cli compare previous latest --program setup.exe --verbose
 DeltaScope-cli folders D:\Photos E:\Backup\Photos --content
 DeltaScope-cli check --html security.html
 DeltaScope-cli check "Friend's PC.dsnap" --html friend.html
@@ -410,6 +428,7 @@ DeltaScope-cli monitor --log changes.csv
 DeltaScope-cli monitor --program setup.exe --program msiexec.exe
 DeltaScope-cli monitor --reads --program setup.exe
 DeltaScope-cli record "C:\Downloads\setup.exe"
+DeltaScope-cli save-memory svchost.exe 1234 --out "D:\Saved code"
 DeltaScope-cli snap "Before cleanup" --shadow-copy
 DeltaScope-cli snap "With WSL" --wsl-files
 DeltaScope-cli update-driver-list
@@ -438,6 +457,12 @@ files are listed, the most read first, with bytes, reads, first and last time.
 each program, busiest first, with its hosts, and the programs seen on the network for the first
 time that day. `--days` lists the days kept, `--find` keeps the programs and hosts that contain a
 text.
+
+`compare` takes `--program` and `--hide-program` as `monitor` does, for the changes whose program
+the background watch's log names. `save-memory` (as administrator) takes process IDs or program
+file names (`svchost.exe` or `svchost`: every running process of that program) and saves the code
+the security check finds in their memory, one folder per process ("svchost.exe 1234", with "Saved
+code.txt"), in `--out` or a new "Saved code <date time>" folder of the current folder.
 
 `DeltaScope-cli.exe` is the console version: the terminal waits for each command and gets its exit
 code (0 success, 1 error, 2 bad arguments). In PowerShell, from its folder, type `.\DeltaScope-cli`.
