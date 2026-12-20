@@ -2441,7 +2441,7 @@ mod tests {
 
         let net = c.net.as_ref().unwrap();
         let det = net.detail(r"C:\App\app.exe", true).expect("the program");
-        let mut eps: Vec<(String, u64, u64)> = det.peers.iter().map(|(p, _)| (p.endpoint(), p.sent, p.received)).collect();
+        let mut eps: Vec<(String, u64, u64)> = det.peers.iter().map(|p| (p.endpoint(), p.sent, p.received)).collect();
         eps.sort();
         assert_eq!(
             eps,

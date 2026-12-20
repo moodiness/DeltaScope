@@ -417,9 +417,9 @@ fn hosts(ui: &mut egui::Ui, d: &Detail, traced: bool, row_h: f32) {
         })
         .body(|body| {
             body.rows(row_h, d.peers.len(), |mut row| {
-                let (x, name) = &d.peers[row.index()];
+                let x = &d.peers[row.index()];
                 row.col(|ui| {
-                    match name {
+                    match &x.name {
                         Some(n) => ui.add(egui::Label::new(n.as_str()).truncate()),
                         None => ui.label(RichText::new("—").weak()),
                     };
@@ -512,8 +512,8 @@ fn as_text(d: &Detail, traced: bool) -> String {
         t.push_str(&format!("{}\r\n", netwatch::traffic(s.sent, s.received)));
     }
     t.push_str(&format!("\r\nHosts ({}):\r\n", d.peers.len()));
-    for (x, name) in &d.peers {
-        let mut line = format!("  {} {}", x.proto.label(), netwatch::host(name.as_deref(), x.addr, x.port));
+    for x in &d.peers {
+        let mut line = format!("  {} {}", x.proto.label(), netwatch::host(x.name.as_deref(), x.addr, x.port));
         let traffic = netwatch::traffic(x.sent, x.received);
         if !traffic.is_empty() {
             line.push_str(&format!("  {}", traffic));

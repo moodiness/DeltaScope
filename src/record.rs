@@ -190,17 +190,20 @@ fn network_note(net: &crate::netwatch::NetWatch, tree: &[Process], name: &str) -
             images.push(p.image.to_string());
         }
     }
-    let mut hosts: Vec<(Peer, Option<String>)> = Vec::new();
+    let mut hosts: Vec<Peer> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     for i in &images {
         let Some(d) = net.detail(i, false) else { continue };
-        for (p, n) in d.peers {
-            match hosts.iter_mut().find(|(q, _)| q.proto == p.proto && q.addr == p.addr && q.port == p.port) {
-                Some((q, _)) => {
+        for p in d.peers {
+            match hosts.iter_mut().find(|q| q.proto == p.proto && q.addr == p.addr && q.port == p.port) {
+                Some(q) => {
                     q.sent += p.sent;
                     q.received += p.received;
+                    if q.name.is_none() {
+                        q.name = p.name;
+                    }
                 }
-                None => hosts.push((p, n)),
+                None => hosts.push(p),
             }
         }
         for l in d.lookups {
@@ -212,10 +215,10 @@ fn network_note(net: &crate::netwatch::NetWatch, tree: &[Process], name: &str) -
     if hosts.is_empty() && names.is_empty() {
         return format!("Network: {} and the programs it started did not use the network.", name);
     }
-    hosts.sort_by_key(|h| std::cmp::Reverse(h.0.bytes()));
+    hosts.sort_by_key(|h| std::cmp::Reverse(h.bytes()));
     let mut s = format!("Network: {} and the programs it started talked to {}", name, text::plural(hosts.len() as u64, "host"));
     if !hosts.is_empty() {
-        let list: Vec<String> = hosts.iter().take(NOTE_LIST).map(|(p, n)| netwatch::describe(p, n.as_deref())).collect();
+        let list: Vec<String> = hosts.iter().take(NOTE_LIST).map(netwatch::describe).collect();
         s.push_str(&format!(": {}", list.join(", ")));
         if hosts.len() > NOTE_LIST {
             s.push_str(&format!(" and {} more", hosts.len() - NOTE_LIST));

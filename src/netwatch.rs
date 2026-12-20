@@ -97,6 +97,12 @@ pub struct Peer {
     /// FILETIMEs
     pub first: u64,
     pub last: u64,
+    /// Its name when known: the name this program looked up for the address, else the one
+    /// looked up last for it by any program when this program first talked to it. Many sites can
+    /// share an address: later lookups by other programs do not change it.
+    pub name: Option<String>,
+    /// `name` is one this program looked up
+    own_name: bool,
 }
 
 impl Peer {
@@ -151,8 +157,8 @@ pub struct Summary {
 #[derive(Clone, Debug)]
 pub struct Detail {
     pub summary: Summary,
-    /// Each host with its name when known, the busiest first
-    pub peers: Vec<(Peer, Option<String>)>,
+    /// Each host, the busiest first
+    pub peers: Vec<Peer>,
     /// The most recent first
     pub lookups: Vec<Lookup>,
 }
@@ -199,12 +205,17 @@ impl Prog {
     }
 
     /// Its path, or one of its hosts or names, contains `find` (lowercase).
-    fn matches(&self, find: &str, names: &HashMap<IpAddr, String>) -> bool {
+    fn matches(&self, find: &str) -> bool {
         self.image.to_lowercase().contains(find)
             || self.lookups.keys().any(|k| k.contains(find))
             || self.peers.values().any(|p| {
-                p.endpoint().contains(find) || names.get(&p.addr).is_some_and(|n| n.to_lowercase().contains(find))
+                p.endpoint().contains(find) || p.name.as_deref().is_some_and(|n| n.to_lowercase().contains(find))
             })
+    }
+
+    /// The name it looked up last that found `addr`.
+    fn looked_up(&self, addr: IpAddr) -> Option<&str> {
+        self.lookups.values().filter(|l| l.addrs.contains(&addr)).max_by_key(|l| l.last).map(|l| l.name.as_str())
     }
 
     fn summary(&self, local: bool) -> Summary {
@@ -239,7 +250,7 @@ struct Seen<'a> {
 #[derive(Default)]
 struct State {
     programs: HashMap<String, Prog>,
-    /// The name looked up last for each address
+    /// The name looked up last for each address, by any program
     names: HashMap<IpAddr, String>,
     news: VecDeque<News>,
     next_seq: u64,
@@ -273,21 +284,10 @@ impl State {
         }
     }
 
-    fn prog(&mut self, image: &str, pid: u32, time: u64) -> Option<&mut Prog> {
-        let key = image.to_uppercase();
-        if !self.programs.contains_key(&key) && self.programs.len() >= MAX_PROGRAMS {
-            return None;
-        }
-        let p = self.programs.entry(key).or_insert_with(|| Prog { image: image.to_string(), ..Default::default() });
-        p.touch(pid, time);
-        Some(p)
-    }
-
     fn record(&mut self, s: Seen) {
         let addr = s.remote.0.to_canonical();
         let local = self.is_local(&addr);
-        let name = self.names.get(&addr).cloned();
-        let Some(prog) = self.prog(s.image, s.pid, s.time) else { return };
+        let Some(prog) = prog(&mut self.programs, s.image, s.pid, s.time) else { return };
         if !local {
             prog.sent += s.sent;
             prog.received += s.received;
@@ -300,12 +300,19 @@ impl State {
             p.incoming |= s.incoming;
             p.first = p.first.min(s.time);
             p.last = p.last.max(s.time);
+            if p.name.is_none() {
+                p.name = self.names.get(&addr).cloned();
+            }
             return;
         }
         if prog.peers.len() >= MAX_PEERS {
             prog.more_peers = true;
             return;
         }
+        let (name, own_name) = match prog.looked_up(addr) {
+            Some(n) => (Some(n.to_string()), true),
+            None => (self.names.get(&addr).cloned(), false),
+        };
         prog.peers.insert(
             key,
             Peer {
@@ -320,6 +327,8 @@ impl State {
                 already: s.already,
                 first: s.time,
                 last: s.time,
+                name: name.clone(),
+                own_name,
             },
         );
         let image = prog.image.clone();
@@ -350,6 +359,17 @@ impl State {
             self.names.insert(*a, name.to_string());
         }
     }
+}
+
+/// The program with this path, added when new.
+fn prog<'a>(programs: &'a mut HashMap<String, Prog>, image: &str, pid: u32, time: u64) -> Option<&'a mut Prog> {
+    let key = image.to_uppercase();
+    if !programs.contains_key(&key) && programs.len() >= MAX_PROGRAMS {
+        return None;
+    }
+    let p = programs.entry(key).or_insert_with(|| Prog { image: image.to_string(), ..Default::default() });
+    p.touch(pid, time);
+    Some(p)
 }
 
 /// The network activity seen while watching, per program.
@@ -419,7 +439,14 @@ impl NetWatch {
         let addrs = parse_results(results);
         let mut st = self.lock();
         st.name_addresses(name, &addrs);
-        let Some(prog) = st.prog(image, pid, time) else { return };
+        let Some(prog) = prog(&mut st.programs, image, pid, time) else { return };
+        // The program's hosts at these addresses take this name, unless it looked up one for them before
+        for p in prog.peers.values_mut() {
+            if !p.own_name && addrs.contains(&p.addr) {
+                p.name = Some(name.to_string());
+                p.own_name = true;
+            }
+        }
         let key = name.to_ascii_lowercase();
         if !prog.lookups.contains_key(&key) && prog.lookups.len() >= MAX_LOOKUPS {
             return;
@@ -456,7 +483,7 @@ impl NetWatch {
         let mut v: Vec<Summary> = st
             .programs
             .values()
-            .filter(|p| find.is_empty() || p.matches(&find, &st.names))
+            .filter(|p| find.is_empty() || p.matches(&find))
             .map(|p| p.summary(local))
             .filter(|s| local || s.peers > 0 || s.lookups > 0)
             .collect();
@@ -471,12 +498,11 @@ impl NetWatch {
     pub fn detail(&self, image: &str, local: bool) -> Option<Detail> {
         let st = self.lock();
         let p = st.programs.get(&image.to_uppercase())?;
-        let mut peers: Vec<(Peer, Option<String>)> =
-            p.peers.values().filter(|x| local || !x.local).map(|x| (x.clone(), st.names.get(&x.addr).cloned())).collect();
+        let mut peers: Vec<Peer> = p.peers.values().filter(|x| local || !x.local).cloned().collect();
         let mut lookups: Vec<Lookup> = p.lookups.values().cloned().collect();
         let summary = p.summary(local);
         drop(st);
-        peers.sort_by_key(|p| std::cmp::Reverse((p.0.bytes(), p.0.last)));
+        peers.sort_by_key(|p| std::cmp::Reverse((p.bytes(), p.last)));
         lookups.sort_by_key(|l| std::cmp::Reverse(l.last));
         Some(Detail { summary, peers, lookups })
     }
@@ -515,9 +541,9 @@ pub fn host(name: Option<&str>, addr: IpAddr, port: u16) -> String {
 }
 
 /// "www.example.com (93.184.216.34:443, received 2.1 MB)", "93.184.216.34:443".
-pub fn describe(p: &Peer, name: Option<&str>) -> String {
+pub fn describe(p: &Peer) -> String {
     let t = traffic(p.sent, p.received);
-    match (name, t.is_empty()) {
+    match (&p.name, t.is_empty()) {
         (Some(n), true) => format!("{} ({})", n, p.endpoint()),
         (Some(n), false) => format!("{} ({}, {})", n, p.endpoint(), t),
         (None, true) => p.endpoint(),
@@ -709,9 +735,9 @@ mod tests {
         assert_eq!((s[0].sent, s[0].received, s[0].peers, s[0].lookups), (500, 7000, 1, 1));
         let d = w.detail(r"c:\app\APP.exe", false).unwrap();
         assert_eq!(d.peers.len(), 1);
-        let (p, name) = &d.peers[0];
+        let p = &d.peers[0];
         assert_eq!((p.endpoint().as_str(), p.sent, p.received, p.connections), ("93.184.216.34:443", 500, 7000, 1));
-        assert_eq!(name.as_deref(), Some("example.com"));
+        assert_eq!(p.name.as_deref(), Some("example.com"));
         assert_eq!(w.detail(r"C:\App\app.exe", true).unwrap().peers.len(), 2);
         assert!(w.detail(r"C:\Other\other.exe", false).unwrap().lookups[0].failed);
         let (news, next) = w.news_since(0);
@@ -719,6 +745,47 @@ mod tests {
         assert_eq!(news[0].name.as_deref(), Some("example.com"));
         assert!(news[1].local);
         assert!(w.news_since(next).0.is_empty());
+    }
+
+    /// Many sites share an address (Cloudflare, for example): a host keeps the name it had when the
+    /// program talked to it, and the program's own lookups win over those of other programs.
+    #[test]
+    fn shared_addresses_keep_their_names() {
+        let w = NetWatch::new(Source::Trace);
+        w.set_local(&[v4("192.168.1.10")]);
+        let me = (v4("192.168.1.10"), 50000);
+        let shared = (v4("188.114.97.6"), 443);
+        let name_of = |image: &str| w.detail(image, false).unwrap().peers[0].name.clone();
+        w.lookup(100, r"D:\tool.exe", "tool.example", 0, "188.114.97.6;", 10);
+        w.packet(100, r"D:\tool.exe", Proto::Tcp, false, shared, me, 1000, 11);
+        // Another program, with no lookup of its own, talks to it: the name looked up last then
+        w.packet(200, r"C:\Windows\System32\svchost.exe", Proto::Tcp, false, shared, me, 1000, 12);
+        // A browser looks up another site at the same address and talks to it
+        w.lookup(300, r"C:\Browser\browser.exe", "ads.example", 0, "188.114.97.6;", 13);
+        w.packet(300, r"C:\Browser\browser.exe", Proto::Tcp, false, shared, me, 1000, 14);
+        w.packet(100, r"D:\tool.exe", Proto::Tcp, false, shared, me, 1000, 15);
+        w.packet(200, r"C:\Windows\System32\svchost.exe", Proto::Tcp, false, shared, me, 1000, 16);
+        assert_eq!(name_of(r"D:\tool.exe").as_deref(), Some("tool.example"));
+        assert_eq!(name_of(r"C:\Windows\System32\svchost.exe").as_deref(), Some("tool.example"));
+        assert_eq!(name_of(r"C:\Browser\browser.exe").as_deref(), Some("ads.example"));
+        let found: Vec<String> = w.summaries(false, "tool.example").into_iter().map(|s| s.image).collect();
+        assert_eq!(found.len(), 2, "{:?}", found);
+        assert!(!found.contains(&r"C:\Browser\browser.exe".to_string()));
+
+        // A connection seen before its program's lookup is reported: the lookup names it, and
+        // stays its name
+        let other = (v4("104.16.1.1"), 443);
+        w.lookup(400, r"C:\Other\first.exe", "first.example", 0, "104.16.1.1;", 20);
+        w.packet(500, r"C:\App\app.exe", Proto::Tcp, false, other, me, 1000, 21);
+        assert_eq!(name_of(r"C:\App\app.exe").as_deref(), Some("first.example"));
+        w.lookup(500, r"C:\App\app.exe", "app.example", 0, "104.16.1.1;", 20);
+        w.lookup(500, r"C:\App\app.exe", "later.example", 0, "104.16.1.1;", 30);
+        w.lookup(400, r"C:\Other\first.exe", "first.example", 0, "104.16.1.1;", 31);
+        assert_eq!(name_of(r"C:\App\app.exe").as_deref(), Some("app.example"));
+        // The first host told for a program carries the name it was given
+        let (news, _) = w.news_since(0);
+        let first = news.iter().find(|n| n.image == r"C:\Browser\browser.exe").unwrap();
+        assert_eq!(first.name.as_deref(), Some("ads.example"));
     }
 
     /// The connection table of this PC can be read without administrator rights.

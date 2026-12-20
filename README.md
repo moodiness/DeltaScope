@@ -532,6 +532,9 @@ when "Let Windows track app launches" is off: the snapshot says so.
 Network activity: as administrator every packet is counted and the names looked up are seen;
 otherwise the connections are read every 2 seconds (Windows lets only administrators read the DNS
 cache, so hosts are then shown by their address).
+Many sites can share an address: a host keeps the name it had when the program talked to it (the
+name the program looked up for that address, else the last name looked up for it then), and
+lookups made later by other programs do not change it.
 The DLLs and drivers loaded, the threads started in another program, the files read and the
 scripts run come from the event trace: administrators only. PowerShell writes every script block
 only when its "script block logging" policy is on (Group Policy: Administrative Templates >

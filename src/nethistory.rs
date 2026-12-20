@@ -210,14 +210,14 @@ fn current(net: &NetWatch, since: u64) -> BTreeMap<Key, Row> {
     let mut out = BTreeMap::new();
     for s in net.summaries(false, "") {
         let Some(d) = net.detail(&s.image, false) else { continue };
-        for (p, name) in d.peers {
+        for p in d.peers {
             if p.local || p.last < since {
                 continue;
             }
             let address = p.addr.to_string();
             let r = Row {
                 program: s.image.clone(),
-                host: name.unwrap_or_else(|| address.clone()),
+                host: p.name.unwrap_or_else(|| address.clone()),
                 address,
                 port: p.port,
                 proto: p.proto.label().to_string(),
@@ -395,6 +395,28 @@ mod tests {
         // A program name with a comma and quotes survives
         let odd = Row { program: r#"C:\a, "b"\c.exe"#.into(), host: "h".into(), ..Default::default() };
         assert_eq!(fields(to_csv(std::slice::from_ref(&odd)).lines().nth(1).unwrap())[0], odd.program);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A later lookup of another site at the same address does not rename the day's lines.
+    #[test]
+    fn lines_keep_the_name_of_their_time() {
+        let dir = std::env::temp_dir().join(format!("deltascope-nethistory-names-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let now = win::filetime_now();
+        let net = watch();
+        let mut h = History::new(&dir);
+        net.names_found("tool.example", "188.114.97.6;");
+        connect(&net, r"D:\tool.exe", "188.114.97.6", 443, now);
+        h.write(&net);
+        net.names_found("ads.example", "188.114.97.6;");
+        connect(&net, r"D:\tool.exe", "188.114.97.6", 443, now);
+        connect(&net, r"C:\Browser\browser.exe", "188.114.97.6", 443, now);
+        h.write(&net);
+        let rows = read_day(&dir, &h.day);
+        let host_of = |program: &str| rows.iter().find(|r| r.program == program).map(|r| r.host.clone());
+        assert_eq!(host_of(r"D:\tool.exe").as_deref(), Some("tool.example"), "{:?}", rows);
+        assert_eq!(host_of(r"C:\Browser\browser.exe").as_deref(), Some("ads.example"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -872,7 +872,7 @@ fn network_cmd(a: &mut Args) -> Result<(), Fail> {
             facts.push(format!("{} looked up", text::plural(d.lookups.len() as u64, "name")));
         }
         say(&format!("    {}", facts.join("; ")));
-        for (p, name) in d.peers.iter().take(NET_LIST) {
+        for p in d.peers.iter().take(NET_LIST) {
             let mut notes: Vec<String> = Vec::new();
             if p.incoming {
                 notes.push("incoming".into());
@@ -886,7 +886,7 @@ fn network_cmd(a: &mut Args) -> Result<(), Fail> {
             say(&format!(
                 "    {} {}{}",
                 p.proto.label(),
-                netwatch::describe(p, name.as_deref()),
+                netwatch::describe(p),
                 if notes.is_empty() { String::new() } else { format!(" [{}]", notes.join(", ")) }
             ));
         }
