@@ -176,7 +176,8 @@ fn snapshot_due() -> bool {
     newest.is_none_or(|t| t.elapsed().unwrap_or_default() >= Duration::from_secs(23 * 3600))
 }
 
-fn csv_line(ev: &LiveEvent) -> String {
+/// One row of the log (read back by watchlog.rs, which names the programs of comparisons).
+pub(crate) fn csv_line(ev: &LiveEvent) -> String {
     let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
     let c = &ev.change;
     let kind = match ev.kind {
@@ -203,7 +204,7 @@ fn csv_line(ev: &LiveEvent) -> String {
     )
 }
 
-const CSV_HEADER: &str = "\u{feff}\"Time\",\"Action\",\"Category\",\"Path\",\"Details\",\"Noise\",\"Point of interest\",\"Reason\",\"Signature\",\"Program\",\"Can be recovered from\"\r\n";
+pub(crate) const CSV_HEADER: &str = "\u{feff}\"Time\",\"Action\",\"Category\",\"Path\",\"Details\",\"Noise\",\"Point of interest\",\"Reason\",\"Signature\",\"Program\",\"Can be recovered from\"\r\n";
 
 fn notice(c: &Change) -> String {
     let what = format!("{} · {}", text::kind(c.kind), rules::label(&c.category));

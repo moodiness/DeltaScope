@@ -108,8 +108,19 @@ pub fn from_this_pc(h: &SnapshotHeader) -> bool {
     h.machine.is_empty() || h.machine.eq_ignore_ascii_case(&crate::win::computer_name())
 }
 
-/// Compares two snapshot files.
+/// Compares two snapshot files. When both were taken on this PC, the changes the background
+/// watch saw between them name the programs that made them (watchlog.rs).
 pub fn run(path_a: &str, path_b: &str, p: &ScanProgress, check_signatures: bool) -> Result<CompareResult, String> {
+    let t = Instant::now();
+    let mut res = run_without_log(path_a, path_b, p, check_signatures)?;
+    crate::watchlog::attach(&mut res, p);
+    res.elapsed_ms = t.elapsed().as_millis() as u64;
+    Ok(res)
+}
+
+/// Compares two snapshot files, without the programs of the background watch's log: a recording
+/// names the programs from its own trace first (record.rs).
+pub fn run_without_log(path_a: &str, path_b: &str, p: &ScanProgress, check_signatures: bool) -> Result<CompareResult, String> {
     let t = Instant::now();
     let ra = SnapshotReader::open(path_a).map_err(|e| format!("{}: {}", path_a, e))?;
     let rb = SnapshotReader::open(path_b).map_err(|e| format!("{}: {}", path_b, e))?;

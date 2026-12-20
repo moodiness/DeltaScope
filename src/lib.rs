@@ -42,6 +42,7 @@ mod undo;
 mod update;
 mod usn;
 mod vault;
+mod watchlog;
 mod win;
 
 /// DeltaScope.exe: the window, the commands given on its command line, or the background watch.

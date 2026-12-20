@@ -44,6 +44,10 @@ Usage:
       --diffs               Prints the lines that changed in text files, when an earlier version
                             was kept (shadow copy made with the snapshot, copy kept by the monitor)
       --no-signatures       Skips the digital signature checks
+      --program <name>      Shows only the changes made by this program (repeatable), as for monitor:
+                            the programs come from the background watch's log, for two snapshots
+                            of this PC taken while it ran (as administrator)
+      --hide-program <name> Hides the changes made by this program (repeatable)
   DeltaScope-cli diff <old file> <new file>         The lines that changed between two versions of a text
                                                     file (UTF-8, UTF-16 or ANSI), as diff -u writes them.
   DeltaScope-cli folders <folder1> <folder2> [options]
@@ -447,7 +451,7 @@ struct Output {
     /// Prints the lines that changed in text files
     diffs: bool,
     filters: Vec<String>,
-    /// Programs to show or hide (record only)
+    /// Programs to show or hide (compare and record)
     programs: ProgramFilter,
 }
 
@@ -479,7 +483,8 @@ fn absolute(p: &str) -> String {
 }
 
 fn compare_cmd(a: &mut Args) -> Result<(), Fail> {
-    let out = output_options(a, true)?;
+    let mut out = output_options(a, true)?;
+    out.programs = ProgramFilter::from_lists(&a.values("--program")?, &a.values("--hide-program")?);
     let no_sig = a.flag("--no-signatures");
     let keep = a.flag("--keep");
     let dir = a.value("--out")?.unwrap_or_else(settings::snapshot_dir);
@@ -527,6 +532,13 @@ fn compare_cmd(a: &mut Args) -> Result<(), Fail> {
     let res = r.map_err(Fail::Error)?;
     say(&format!("Before: {} ({})", res.a.name, win::format_filetime(res.a.created)));
     say(&format!("After:  {} ({})", res.b.name, win::format_filetime(res.b.created)));
+    if !out.programs.is_empty() {
+        if res.changes.iter().any(|c| c.program().is_some()) {
+            say(&format!("Program filter: {}", out.programs.text()));
+        } else {
+            say(programs_unknown(&out.programs));
+        }
+    }
     print_result(&res, &out, true)
 }
 
@@ -972,7 +984,7 @@ fn print_result(res: &CompareResult, o: &Output, system: bool) -> Result<(), Fai
             if !c.signer.is_empty() {
                 say(&format!("             Signature: {}", c.signer));
             }
-            for (k, v) in c.info.iter().filter(|(k, _)| k == crate::model::PROGRAM || k == crate::model::RECOVERY) {
+            for (k, v) in c.info.iter().filter(|(k, _)| [crate::model::PROGRAM, crate::model::CHANGED_AT, crate::model::RECOVERY].contains(&k.as_str())) {
                 say(&format!("             {}: {}", k, text::cut(v, 200)));
             }
         }

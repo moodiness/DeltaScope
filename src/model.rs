@@ -10,8 +10,12 @@ pub const MAX_STORED_DATA: usize = 1024;
 
 /// Separator between a registry key and a value name, or between the parts of a system item key.
 pub const SEP: &str = " > ";
-/// Extra fact of a change: the program that made it (live monitor and recordings, administrators only).
+/// Extra fact of a change: the program that made it (live monitor and recordings, administrators
+/// only; comparisons from the background watch's log).
 pub const PROGRAM: &str = "Program";
+/// Extra fact of a change found by a comparison: when the background watch saw it last (local
+/// time, "2026-12-20 00:23:07"), with its program (see watchlog.rs).
+pub const CHANGED_AT: &str = "Changed at";
 /// Extra facts of a deleted or changed file: where a copy of it is (the Recycle Bin, a shadow copy,
 /// a copy kept by the live monitor), and the path of that copy, which the undo script restores.
 pub const RECOVERY: &str = "Can be recovered from";

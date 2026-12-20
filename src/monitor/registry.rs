@@ -190,7 +190,7 @@ fn link_target(parent: HKEY, name: &str) -> Option<String> {
 }
 
 /// "HKEY_LOCAL_MACHINE\SOFTWARE" -> "HKLM\SOFTWARE", the form the rules and reports use.
-fn short_hive(path: &str) -> String {
+pub(crate) fn short_hive(path: &str) -> String {
     let path = path.trim().trim_end_matches('\\');
     let (hive, rest) = match path.split_once('\\') {
         Some((h, r)) => (h, Some(r)),

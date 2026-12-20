@@ -107,7 +107,7 @@ pub enum ProgramPick {
 /// Whether the filter bar offers the program filter.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ProgramBox {
-    /// No change can name its program (comparisons of snapshots)
+    /// No change names its program (comparisons of snapshots the background watch did not see)
     No,
     /// Without administrator rights, programs are not traced: the box says so
     NotTraced,

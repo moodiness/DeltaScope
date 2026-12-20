@@ -36,7 +36,7 @@ use crate::text;
 use crate::win;
 
 pub(crate) mod files;
-mod registry;
+pub(crate) mod registry;
 mod system;
 pub(crate) mod trace;
 

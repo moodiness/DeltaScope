@@ -139,7 +139,7 @@ pub fn run(o: &RecordOptions, r: &Recording, p: &ScanProgress) -> Result<Recorde
         t.stop();
     }
     p.set_phase("Comparing…");
-    let mut result = compare::run(&before, &after, p, o.check_signatures)?;
+    let mut result = compare::run_without_log(&before, &after, p, o.check_signatures)?;
     match &tracer {
         Ok(t) => {
             let procs = t.processes();
@@ -173,6 +173,8 @@ pub fn run(o: &RecordOptions, r: &Recording, p: &ScanProgress) -> Result<Recorde
             ),
         ),
     }
+    // The changes the recording's own trace did not name, from the background watch's log
+    crate::watchlog::attach(&mut result, p);
     Ok(Recorded { result, before, after })
 }
 
