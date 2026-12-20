@@ -11,7 +11,7 @@ use crate::monitor::{LiveEvent, LiveKind, Monitor, MonitorOptions};
 use crate::program_filter::ProgramFilter;
 use crate::scan::{self, ScanOptions};
 use crate::settings::{self, Settings};
-use crate::{compare, dircompare, report, rules, text, undo, update, win};
+use crate::{byprogram, compare, dircompare, report, rules, text, undo, update, win};
 
 const USAGE: &str = r#"DeltaScope - sees everything that changes on a Windows PC: files, registry, drivers,
 services, tasks, processes, DLLs, ports, certificates and more.
@@ -38,6 +38,7 @@ Usage:
       --csv <file>          Writes the changes as CSV
       --json <file>         Writes the changes as JSON
       --undo <file.ps1>     Writes an undo script (simulation by default) and its .reg file
+      --by-program <file.html>  Groups changes by the program that made them in an interactive report
       --include-noise       Also lists changes classified as noise
       --verbose             Prints every change, not only the summary
       --filter <text>       Keeps only changes whose path contains this text (repeatable)
@@ -73,6 +74,8 @@ Usage:
                             program reads; a summary per program and file is printed at the end
       --include-noise       Also shows noise
       --log <file.csv>      Also writes the events to a CSV file (those the program filters keep)
+      --by-program <file.html>  When it stops, writes the changes grouped by the program that made
+                            them (those the program filters keep)
       --duration <seconds>  Stops after this time
   DeltaScope-cli network [options]                  Shows which programs connect to which hosts, as it
                                                     happens, until Ctrl+C; then what each one sent and
@@ -89,6 +92,18 @@ Usage:
                                                     network for the first time.
       --find <text>         Only the programs and hosts that contain this text
       --days                Lists the days recorded
+  DeltaScope-cli by-program [<day> | <file.csv>]... [options]
+                                                    What each program created, modified, renamed or deleted:
+                                                    files and folders, registry keys and values, system items.
+                                                    From the background watch's log of a day (2026-12-18,
+                                                    default the latest), or from CSV files of the live monitor
+                                                    (Export > CSV or monitor --log). Administrator rights
+                                                    are needed when tracing programs.
+      --html <file>         Writes the interactive HTML page
+      --csv <file>          Writes one line per program and item
+      --find <text>         Only the programs whose path contains this text
+      --include-noise       Also counts the changes classified as noise
+      --verbose             Prints every item, not only the count per program
   DeltaScope-cli record [options] <program> [arguments]
                                                     Records an installation: takes a snapshot, runs the
                                                     program, waits until it and every program it started
@@ -98,7 +113,8 @@ Usage:
                                                     made it, and other programs' changes are noise.
       --root, --no-files, --no-registry, --no-system, --no-mft, --no-efi, --wsl-files, --out
                                                     As for snap
-      --html, --csv, --json, --undo, --include-noise, --verbose, --filter, --no-signatures    As for compare
+      --html, --csv, --json, --undo, --by-program, --include-noise, --verbose, --filter, --no-signatures
+                                                    As for compare
       --program, --hide-program    As for monitor
   DeltaScope-cli check [<snapshot>] [options]       Security check of the PC as it is now, or of a snapshot
                                                     (taken on this PC or another): what starts with Windows,
@@ -302,6 +318,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "diff" => diff_cmd(&mut rest),
         "network" => network_cmd(&mut rest),
         "network-log" => network_log_cmd(&mut rest),
+        "by-program" => by_program_cmd(&mut rest),
         "update-driver-list" => update_driver_list(&mut rest),
         "check-update" => check_update(&mut rest),
         "save-memory" => save_memory(&mut rest),
@@ -446,6 +463,8 @@ struct Output {
     csv: Option<String>,
     json: Option<String>,
     undo: Option<String>,
+    /// The changes grouped by the program that made them
+    by_program: Option<String>,
     include_noise: bool,
     verbose: bool,
     /// Prints the lines that changed in text files
@@ -455,12 +474,13 @@ struct Output {
     programs: ProgramFilter,
 }
 
-fn output_options(a: &mut Args, allow_undo: bool) -> Result<Output, Fail> {
+fn output_options(a: &mut Args, comparison: bool) -> Result<Output, Fail> {
     Ok(Output {
         html: a.value("--html")?,
         csv: a.value("--csv")?,
         json: a.value("--json")?,
-        undo: if allow_undo { a.value("--undo")? } else { None },
+        undo: if comparison { a.value("--undo")? } else { None },
+        by_program: if comparison { a.value("--by-program")? } else { None },
         include_noise: a.flag("--include-noise"),
         verbose: a.flag("--verbose"),
         diffs: a.flag("--diffs"),
@@ -556,7 +576,7 @@ fn split_record_args(args: &[String]) -> (Vec<String>, Option<String>, Vec<Strin
         "--verbose",
         "--no-signatures",
     ];
-    const VALUES: &[&str] = &["--root", "--out", "--html", "--csv", "--json", "--undo", "--filter", "--program", "--hide-program"];
+    const VALUES: &[&str] = &["--root", "--out", "--html", "--csv", "--json", "--undo", "--by-program", "--filter", "--program", "--hide-program"];
     let mut opts = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -691,6 +711,121 @@ fn print_diffs(shown: &[&Change]) {
             Err(e) => say(&format!("{}: {}", c.path, e)),
         }
     }
+}
+
+/// Said after the changes by program when none names its program.
+fn untraced_note(groups: &[byprogram::ProgramChanges]) -> &'static str {
+    if groups.iter().any(|g| g.path != byprogram::UNTRACED) || groups.is_empty() {
+        ""
+    } else {
+        " (no change names its program: DeltaScope names them when it watches as administrator)"
+    }
+}
+
+/// What each program changed: from the background watch's log of a day, or from CSV files of the
+/// live monitor.
+fn by_program_cmd(a: &mut Args) -> Result<(), Fail> {
+    let html = a.value("--html")?;
+    let csv = a.value("--csv")?;
+    let find = a.value("--find")?.unwrap_or_default().to_lowercase();
+    let include_noise = a.flag("--include-noise");
+    let verbose = a.flag("--verbose");
+    a.no_unknown_options()?;
+    let dir = crate::background::log_dir();
+    // (file, what the page calls it)
+    let mut files: Vec<(std::path::PathBuf, String)> = Vec::new();
+    for x in &a.0 {
+        if crate::watchlog::is_day(x) {
+            let f = dir.join(format!("{}.csv", x));
+            if !f.is_file() {
+                return Err(Fail::Error(format!("The background watch has no log of {}.", x)));
+            }
+            files.push((f, format!("Background watch, {}", x)));
+        } else {
+            let f = std::path::PathBuf::from(absolute(x));
+            if !f.is_file() {
+                return Err(Fail::Error(format!("No such file: {}", x)));
+            }
+            let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            files.push((f, name));
+        }
+    }
+    if files.is_empty() {
+        match crate::watchlog::days(&dir).last() {
+            Some(d) => files.push((dir.join(format!("{}.csv", d)), format!("Background watch, {}", d))),
+            None => {
+                say("The background watch has no log yet: it records the changes as they happen (in the window: Live monitor > Watch in the background). A CSV file of the live monitor can be given instead.");
+                return Ok(());
+            }
+        }
+    }
+    let mut groups = byprogram::from_logs(files.iter().map(|(f, _)| f.as_path())).map_err(Fail::Error)?;
+    if !find.is_empty() {
+        groups.retain(|g| g.path.to_lowercase().contains(&find));
+    }
+    let source = files.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", ");
+    let (first, last) = byprogram::time_span(&groups);
+    say(&format!("Changes by program: {}{}", source, if first.is_empty() { String::new() } else { format!(" ({} → {})", first, last) }));
+    say("");
+    say(&format!("{:<32} {:>9} {:>9} {:>9} {:>9}", "Program", "Files", "Registry", "Other", "Flagged"));
+    let show = |v: u64| if v > 0 { text::num(v) } else { String::new() };
+    let (mut programs, mut items, mut noise) = (0u64, 0u64, 0u64);
+    for g in &groups {
+        let es: Vec<&byprogram::Entry> = g.entries.iter().filter(|e| include_noise || !e.noise).collect();
+        noise += (g.entries.len() - es.len()) as u64;
+        if es.is_empty() {
+            continue;
+        }
+        programs += 1;
+        items += es.len() as u64;
+        let files = es.iter().filter(|e| e.category == "files").count() as u64;
+        let registry = es.iter().filter(|e| e.category == "registry").count() as u64;
+        let flagged = es.iter().filter(|e| e.poi).count() as u64;
+        say(&format!(
+            "{:<32} {:>9} {:>9} {:>9} {:>9}",
+            text::cut(g.name(), 31),
+            show(files),
+            show(registry),
+            show(es.len() as u64 - files - registry),
+            show(flagged)
+        ));
+        if verbose {
+            if g.path != g.name() {
+                say(&format!("    {}", g.path));
+            }
+            for e in &es {
+                say(&format!(
+                    "    {}{:<9}{:<20}{}{}",
+                    if e.poi { "! " } else { "  " },
+                    e.action.label(),
+                    text::cut(rules::label(&e.category), 19),
+                    e.path,
+                    if e.events > 1 { format!(" (×{})", text::num(e.events)) } else { String::new() }
+                ));
+            }
+        }
+    }
+    say(&format!(
+        "Total: {} from {}{}{}",
+        text::plural(items, "item"),
+        text::plural(programs, "program"),
+        if noise > 0 { format!(", {} more classified as noise (--include-noise)", text::num(noise)) } else { String::new() },
+        untraced_note(&groups)
+    ));
+    if html.is_some() || csv.is_some() {
+        say("");
+    }
+    if let Some(f) = &html {
+        let f = absolute(f);
+        report::write_by_program_html(&groups, &source, &f).map_err(|e| Fail::Error(format!("{}: {}", f, e)))?;
+        say(&format!("HTML page: {}", f));
+    }
+    if let Some(f) = &csv {
+        let f = absolute(f);
+        report::write_by_program_csv(&groups, &f).map_err(|e| Fail::Error(format!("{}: {}", f, e)))?;
+        say(&format!("CSV: {}", f));
+    }
+    Ok(())
 }
 
 /// Hosts and names printed for each program at the end
@@ -936,15 +1071,12 @@ fn print_result(res: &CompareResult, o: &Output, system: bool) -> Result<(), Fai
         .filter(|&c| by_path(c) && o.programs.matches(c))
         .collect();
     say(&format!("{:<32} {:>9} {:>9} {:>9} {:>9}", "Category", "Added", "Modified", "Deleted", "Flagged"));
-    for (id, label) in rules::CATEGORIES {
-        let l: Vec<&&Change> = shown.iter().filter(|c| c.category == *id).collect();
-        if l.is_empty() {
-            continue;
-        }
+    for id in rules::in_display_order(shown.iter().map(|c| c.category.as_str())) {
+        let l: Vec<&&Change> = shown.iter().filter(|c| c.category == id).collect();
         let n = |k| l.iter().filter(|c| c.kind == k).count() as u64;
         say(&format!(
             "{:<32} {:>9} {:>9} {:>9} {:>9}",
-            label,
+            rules::label(id),
             text::num(n(crate::model::ChangeKind::Added)),
             text::num(n(crate::model::ChangeKind::Modified)),
             text::num(n(crate::model::ChangeKind::Deleted)),
@@ -1028,7 +1160,7 @@ fn print_result(res: &CompareResult, o: &Output, system: bool) -> Result<(), Fai
     };
     let need_full = o.include_noise && o.filters.is_empty() && o.programs.is_empty();
     let for_files = if need_full { res } else { &filtered };
-    if o.html.is_some() || o.csv.is_some() || o.json.is_some() || o.undo.is_some() {
+    if o.html.is_some() || o.csv.is_some() || o.json.is_some() || o.undo.is_some() || o.by_program.is_some() {
         say("");
     }
     if let Some(f) = &o.html {
@@ -1055,6 +1187,15 @@ fn print_result(res: &CompareResult, o: &Output, system: bool) -> Result<(), Fai
         let f = absolute(f);
         report::write_json(for_files, &f).map_err(|e| Fail::Error(format!("{}: {}", f, e)))?;
         say(&format!("JSON: {}", f));
+    }
+    if let Some(f) = &o.by_program {
+        // The page has its own noise switch, as the HTML report
+        let changes = res.changes.iter().filter(|c| by_path(c));
+        let groups = byprogram::group(changes.map(byprogram::Seen::of_change), &o.programs);
+        let f = absolute(f);
+        let source = format!("{} → {}", res.a.name, res.b.name);
+        report::write_by_program_html(&groups, &source, &f).map_err(|e| Fail::Error(format!("{}: {}", f, e)))?;
+        say(&format!("Changes by program: {}{}", f, untraced_note(&groups)));
     }
     if let Some(f) = &o.undo {
         if !system {
@@ -1116,12 +1257,11 @@ fn check(a: &mut Args) -> Result<(), Fail> {
     let shown: Vec<&Change> = res.changes.iter().filter(keep).collect();
     say("");
     say(&format!("{:<32} {:>9} {:>9}", "Category", "Items", "Flagged"));
-    for (id, label) in rules::CATEGORIES {
-        let l: Vec<&&Change> = shown.iter().filter(|c| c.category == *id).collect();
-        if !l.is_empty() {
-            let flagged = l.iter().filter(|c| c.sensitive).count() as u64;
-            say(&format!("{:<32} {:>9} {:>9}", label, text::num(l.len() as u64), if flagged > 0 { text::num(flagged) } else { String::new() }));
-        }
+    for id in rules::in_display_order(shown.iter().map(|c| c.category.as_str())) {
+        let l: Vec<&&Change> = shown.iter().filter(|c| c.category == id).collect();
+        let flagged = l.iter().filter(|c| c.sensitive).count() as u64;
+        let flagged = if flagged > 0 { text::num(flagged) } else { String::new() };
+        say(&format!("{:<32} {:>9} {:>9}", rules::label(id), text::num(l.len() as u64), flagged));
     }
     say(&format!("Total: {} items, checked in {:.1} s", text::num(shown.len() as u64), res.elapsed_ms as f64 / 1000.0));
 
@@ -1537,11 +1677,9 @@ fn summary(file: &str) -> Result<(), Fail> {
     if h.has_system {
         let items = r.system().map_err(|e| Fail::Error(format!("{}: {}", file, e)))?;
         say(&format!("  System items: {}", text::num(items.len() as u64)));
-        for (id, label) in rules::CATEGORIES {
-            let n = items.iter().filter(|i| i.category == *id).count();
-            if n > 0 {
-                say(&format!("    {:<32} {:>8}", label, text::num(n as u64)));
-            }
+        for id in rules::in_display_order(items.iter().map(|i| i.category.as_str())) {
+            let n = items.iter().filter(|i| i.category == id).count();
+            say(&format!("    {:<32} {:>8}", rules::label(id), text::num(n as u64)));
         }
     } else {
         say("  System items: not scanned");
@@ -1720,6 +1858,7 @@ fn monitor(a: &mut Args) -> Result<(), Fail> {
     }
     let include_noise = a.flag("--include-noise");
     let log = a.value("--log")?;
+    let by_program = a.value("--by-program")?;
     let duration = match a.value("--duration")? {
         Some(d) => Some(Duration::from_secs_f64(d.parse::<f64>().map_err(|_| Fail::Usage(format!("Not a number: {}", d)))?)),
         None => None,
@@ -1738,7 +1877,7 @@ fn monitor(a: &mut Args) -> Result<(), Fail> {
                 .open(&f)
                 .map_err(|e| Fail::Error(format!("{}: {}", f, e)))?;
             if new {
-                let _ = file.write_all(b"\xEF\xBB\xBFTime,Action,Category,Path,Details,Noise,Point of interest,Signature,Program\r\n");
+                let _ = file.write_all(b"\xEF\xBB\xBFTime,Action,Category,Path,Details,Noise,Reason,Signature,Program\r\n");
             }
             Some(file)
         }
@@ -1765,6 +1904,7 @@ fn monitor(a: &mut Args) -> Result<(), Fail> {
     let t = Instant::now();
     let mut ready_said = false;
     let (mut shown, mut hidden, mut left_out) = (0u64, 0u64, 0u64);
+    let mut groups = byprogram::Groups::default();
     loop {
         if STOP.load(Ordering::Relaxed) || duration.is_some_and(|d| t.elapsed() >= d) {
             break;
@@ -1784,6 +1924,11 @@ fn monitor(a: &mut Args) -> Result<(), Fail> {
                     continue;
                 }
                 print_event(&ev, include_noise, &mut shown, &mut hidden);
+                if by_program.is_some() {
+                    if let Some(change) = byprogram::Seen::of_event(&ev) {
+                        groups.add(change, &programs);
+                    }
+                }
                 if let Some(f) = log_file.as_mut() {
                     let c = &ev.change;
                     let line = format!(
@@ -1816,6 +1961,13 @@ fn monitor(a: &mut Args) -> Result<(), Fail> {
         if hidden > 0 { format!(", {} hidden as noise", text::num(hidden)) } else { String::new() },
         if left_out > 0 { format!(", {} left out by the program filter", text::num(left_out)) } else { String::new() }
     ));
+    if let Some(f) = &by_program {
+        let groups = groups.finish();
+        let f = absolute(f);
+        let source = format!("Live monitor, {}", text::duration(t.elapsed()));
+        report::write_by_program_html(&groups, &source, &f).map_err(|e| Fail::Error(format!("{}: {}", f, e)))?;
+        say(&format!("Changes by program: {}{}", f, untraced_note(&groups)));
+    }
     Ok(())
 }
 
@@ -1918,6 +2070,19 @@ mod tests {
         assert_eq!(program.as_deref(), Some(r"C:\setup.exe"));
         // What follows the program is its own
         assert_eq!(args, strings(&["--program", "x"]));
+    }
+
+    #[test]
+    fn by_program_belongs_to_the_recording_only_before_the_program() {
+        let args = strings(&["--by-program", "report.html", "setup.exe", "--by-program", "arg"]);
+        let (opts, program, tail) = split_record_args(&args);
+        let mut options = Args(opts);
+        let Ok(output) = output_options(&mut options, true) else { panic!("record rejected --by-program") };
+        assert_eq!(output.by_program.as_deref(), Some("report.html"));
+        assert!(options.0.is_empty());
+        assert_eq!(program.as_deref(), Some("setup.exe"));
+        assert_eq!(tail, strings(&["--by-program", "arg"]));
+        assert!(matches!(by_program_cmd(&mut Args(strings(&["--csv", "--verbose"]))), Err(Fail::Usage(_))));
     }
 
     #[test]

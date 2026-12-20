@@ -4,6 +4,7 @@
 
 mod actions;
 mod background;
+mod byprogram;
 mod delete;
 mod cli;
 mod compare;

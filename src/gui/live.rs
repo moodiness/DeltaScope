@@ -10,7 +10,7 @@ use super::{open_file, App};
 use crate::model::{CompareResult, SnapshotHeader};
 use crate::monitor::{LiveEvent, LiveKind, Monitor, MonitorOptions};
 use crate::settings::{self, Settings};
-use crate::{compare, report, rules, text, win};
+use crate::{byprogram, compare, report, rules, text, win};
 
 /// Oldest events are dropped beyond this many.
 const MAX_EVENTS: usize = 2_000_000;
@@ -315,6 +315,28 @@ impl LiveTab {
     }
 }
 
+/// Save and open one report for the selected daily logs or live exports.
+fn logs_by_program() -> Option<Result<String, String>> {
+    let dir = crate::background::log_dir();
+    let files = rfd::FileDialog::new().set_title("Logs to list by program").set_directory(&dir).add_filter("Logs (CSV)", &["csv"]).pick_files()?;
+    let mut names = Vec::new();
+    for f in &files {
+        let stem = f.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        names.push(if f.parent() == Some(dir.as_path()) && crate::watchlog::is_day(&stem) { format!("Background watch, {}", stem) } else { stem });
+    }
+    let name = match names.as_slice() {
+        [one] => format!("DeltaScope by program - {}.html", one.trim_start_matches("Background watch, ")),
+        _ => format!("DeltaScope by program {}.html", win::format_filetime_compact(win::filetime_now())),
+    };
+    let out = rfd::FileDialog::new().set_title("Save the changes by program").set_file_name(name).add_filter("HTML page", &["html"]).save_file()?;
+    let out = out.to_string_lossy().to_string();
+    Some(byprogram::from_logs(files.iter().map(|f| f.as_path())).and_then(|groups| {
+        report::write_by_program_html(&groups, &names.join(", "), &out).map_err(|e| e.to_string())?;
+        let _ = open_file(&out);
+        Ok(out)
+    }))
+}
+
 fn kind_label(k: LiveKind) -> &'static str {
     match k {
         LiveKind::Added => "Added",
@@ -459,6 +481,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let d = crate::background::log_dir();
             let _ = std::fs::create_dir_all(&d);
             let _ = open_file(&d.to_string_lossy());
+        }
+        if ui
+            .button("Logs by program…")
+            .on_hover_text("Group changes by program from one or more daily logs or CSV exports of the live monitor.")
+            .clicked()
+        {
+            msg = logs_by_program();
         }
     });
     if let Some(text) = l.patterns_dialog.as_mut() {
@@ -605,6 +634,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     let f = f.to_string_lossy().to_string();
                     msg = Some(report::write_json(&l.as_result(true), &f).map(|_| f).map_err(|e| e.to_string()));
                 }
+            }
+            let changes = l.events.iter().filter_map(byprogram::Seen::of_event);
+            if let Some(result) = super::results::export_by_program(ui, changes, l.filters.programs(), || format!("Live monitor, {}", duration_text(l.elapsed()))) {
+                msg = Some(result);
             }
         });
     });
