@@ -1683,8 +1683,14 @@ impl Consumer {
         }
         let mut st = self.shared.lock();
         match id {
-            // Write
+            // Write. Not DeltaScope's own: it writes only its own files (copies of new files, logs,
+            // snapshots), which it creates and renames by name; and a write names its file by the
+            // kernel's file key, which Windows gives again to another file once one is gone, so the
+            // copy of a file an installer had just replaced could be taken for a write to it
             16 => {
+                if pid == self.own_pid {
+                    return;
+                }
                 let Some(key) = f.num("FileKey") else { return };
                 let Some(upper) = self.names.borrow().get(&key).map(|n| n.upper.clone()) else { return };
                 let image = self.image(&st, pid);
@@ -2253,6 +2259,26 @@ mod tests {
 
     fn utf16z(s: &str) -> Vec<u8> {
         s.encode_utf16().chain([0]).flat_map(|u| u.to_le_bytes()).collect()
+    }
+
+    /// A write names the program that made it, unless it is DeltaScope's own: a file key whose name
+    /// is out of date must not make DeltaScope the writer of another program's file.
+    #[test]
+    fn deltascope_s_own_writes_name_no_file() {
+        let mut c = test_consumer();
+        c.own_pid = 7;
+        let name = fields_schema(&[("FileKey", 16), ("FileName", 1)]);
+        let mut d = Vec::new();
+        d.extend(0xFFFF_A000_0000_1000u64.to_le_bytes());
+        d.extend(utf16z(r"\??\C:\App\setup-1.2.exe"));
+        c.on_file(10, &Fields::decode(&name, &d, 8), 42, 1);
+        let write = fields_schema(&[("FileKey", 16)]);
+        let key = 0xFFFF_A000_0000_1000u64.to_le_bytes();
+        c.on_file(16, &Fields::decode(&write, &key, 8), 7, 2);
+        let writers = |c: &Consumer| c.shared.lock().files.get(r"C:\APP\SETUP-1.2.EXE").map(|w| w.0.iter().map(|a| a.pid).collect::<Vec<_>>()).unwrap_or_default();
+        assert!(writers(&c).is_empty());
+        c.on_file(16, &Fields::decode(&write, &key, 8), 42, 3);
+        assert_eq!(writers(&c), [42]);
     }
 
     /// Loads, threads, reads and scripts go from the events to the stores, and what deserves a
