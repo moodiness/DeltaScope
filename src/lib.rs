@@ -52,7 +52,9 @@ pub fn window_main() {
         settings::log(&format!("Unexpected error: {}\n{}", info, bt));
     }));
     rules::init(&settings::load_noise_patterns());
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // Read by settings::data_dir
+    settings::take_data_arg(&mut args);
     if args.len() == 1 && args[0] == background::ARG {
         std::process::exit(background::run());
     }
@@ -80,7 +82,9 @@ pub fn console_main() {
     rules::init(&settings::load_noise_patterns());
     // The user waits for its results
     win::prefer_speed();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // Read by settings::data_dir
+    settings::take_data_arg(&mut args);
     if args.is_empty() {
         cli::run(vec!["help".into()]);
         if own_console() {

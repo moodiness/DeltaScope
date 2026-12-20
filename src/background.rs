@@ -1,14 +1,22 @@
 //! Watching in the background: the live monitor without a window, from an icon in the notification
 //! area. It keeps copies of new files, writes what changes to a log per day, notifies points of
 //! interest and takes a snapshot each day. Started as "DeltaScope.exe --background", by the window
-//! or with Windows (only when the user chose so: a value in HKCU\...\Run).
+//! or with Windows (only when the user chose so): from a value in HKCU\...\Run, or, with
+//! administrator rights, from a scheduled task that runs a copy of DeltaScope kept in Program Files.
 
 use std::cell::RefCell;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use windows::core::{Interface, BSTR};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::TaskScheduler::{
+    IExecAction, ITaskFolder, ITaskService, TaskScheduler, TASK_CREATE_OR_UPDATE, TASK_LOGON_INTERACTIVE_TOKEN,
+};
+use windows::Win32::System::Variant::VARIANT;
+use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WAIT_OBJECT_0, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
@@ -133,6 +141,228 @@ pub fn set_starts_with_windows(on: bool) -> Result<(), String> {
     } else {
         Err(format!("Cannot change the Run key of the registry: {}", win::error_message(rc)))
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Starting with Windows with administrator rights
+// ---------------------------------------------------------------------------------------------
+
+/// The scheduled task that starts it with administrator rights when the user signs in.
+const ADMIN_TASK: &str = "DeltaScope background watch";
+/// The folder in Program Files that holds the copy of DeltaScope the task runs.
+const ADMIN_FOLDER: &str = "DeltaScope background watch";
+const ADMIN_EXE: &str = "DeltaScope.exe";
+/// The priority of the task: normal (scheduled tasks run below normal unless told otherwise).
+const TASK_PRIORITY: u32 = 4;
+/// HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND): there is no such task.
+const NO_TASK: i32 = 0x8007_0002_u32 as i32;
+
+/// Where the copy of DeltaScope started with administrator rights is kept. Only administrators can
+/// change what is in Program Files, so a program without administrator rights cannot swap the
+/// program the task starts, as it could a DeltaScope.exe in the user's folders.
+fn admin_dir() -> PathBuf {
+    settings::program_files_dir().join(ADMIN_FOLDER)
+}
+
+/// What the Task Scheduler answered when it failed.
+#[derive(Debug)]
+struct TaskError {
+    /// HRESULT
+    code: i32,
+    message: String,
+}
+
+/// Runs `f` on the root folder of the Task Scheduler, in a thread of its own (the window's thread
+/// is a single-threaded apartment).
+fn with_tasks<T: Send>(f: impl FnOnce(&ITaskFolder) -> windows::core::Result<T> + Send) -> Result<T, TaskError> {
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let _com = crate::scan::system::ComGuard::new();
+            // The error is read, and its COM objects released, before COM is uninitialized
+            unsafe { on_root(f) }.map_err(|e| TaskError { code: e.code().0, message: e.message() })
+        })
+        .join()
+        .unwrap_or_else(|_| Err(TaskError { code: windows::Win32::Foundation::E_FAIL.0, message: "The Task Scheduler failed".into() }))
+    })
+}
+
+/// `f` on the root folder of the Task Scheduler, in a thread where COM is initialized. Every object
+/// is released on return (a temporary of the last expression of the thread would be released
+/// after COM is uninitialized).
+unsafe fn on_root<T>(f: impl FnOnce(&ITaskFolder) -> windows::core::Result<T>) -> windows::core::Result<T> {
+    let svc: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+    let none = VARIANT::default();
+    svc.Connect(&none, &none, &none, &none)?;
+    let root = svc.GetFolder(&BSTR::from("\\"))?;
+    f(&root)
+}
+
+/// It starts with Windows with administrator rights: the version of the copy the scheduled task
+/// starts ("1.8.1", empty when it cannot be read). None without that task.
+pub fn starts_as_admin() -> Option<String> {
+    let exe = with_tasks(|root| unsafe {
+        let action: IExecAction = root.GetTask(&BSTR::from(ADMIN_TASK))?.Definition()?.Actions()?.get_Item(1)?.cast()?;
+        let mut path = BSTR::new();
+        action.Path(&mut path)?;
+        let path = path.display().to_string();
+        Ok(path)
+    })
+    .ok()?;
+    Some(crate::signature::version_facts(&exe).into_iter().find(|(k, _)| k == "Version").map(|(_, v)| v).unwrap_or_default())
+}
+
+/// Makes it start with Windows with administrator rights, or not: a scheduled task, at the user's
+/// sign-in, runs a copy of this DeltaScope.exe kept in Program Files, with the data of this one.
+/// The Run value goes then, not to start it twice. Administrators only.
+pub fn set_starts_as_admin(on: bool) -> Result<(), String> {
+    if !win::is_admin() {
+        return Err("Run DeltaScope as administrator to change this".into());
+    }
+    let dir = admin_dir();
+    if !on {
+        match with_tasks(|root| unsafe { root.DeleteTask(&BSTR::from(ADMIN_TASK), 0) }) {
+            Err(e) if e.code != NO_TASK => return Err(format!("Cannot delete the scheduled task \"{}\": {}", ADMIN_TASK, e.message)),
+            _ => {}
+        }
+        remove_copy(&dir);
+        return Ok(());
+    }
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = install_copy(&me, &dir)?;
+    let user = crate::scan::exec_traces::current_user_sid().ok_or("Cannot read the account of this user")?;
+    let (xml, sddl) = (task_xml(&exe, settings::data_dir(), &user), task_permissions(&user));
+    with_tasks(|root| unsafe {
+        root.RegisterTask(
+            &BSTR::from(ADMIN_TASK),
+            &BSTR::from(xml.as_str()),
+            TASK_CREATE_OR_UPDATE.0,
+            &VARIANT::default(),
+            &VARIANT::default(),
+            TASK_LOGON_INTERACTIVE_TOKEN,
+            &VARIANT::from(sddl.as_str()),
+        )
+        .map(|_| ())
+    })
+    .map_err(|e| format!("Cannot add the scheduled task \"{}\": {}", ADMIN_TASK, e.message))?;
+    set_starts_with_windows(false)
+}
+
+/// The scheduled task: at the user's sign-in, `exe` with the data of this DeltaScope, with the
+/// highest rights of the account, without a time limit, at normal priority, on battery too.
+fn task_xml(exe: &Path, data: &Path, user_sid: &str) -> String {
+    let dir = exe.parent().unwrap_or(exe);
+    let args = format!("{} {} {}", ARG, settings::DATA_ARG, quote_arg(&data.to_string_lossy()));
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Author>DeltaScope</Author>
+    <Description>Starts the background watch of DeltaScope with administrator rights when you sign in.</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{user}</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>{priority}</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{exe}</Command>
+      <Arguments>{args}</Arguments>
+      <WorkingDirectory>{dir}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"#,
+        user = xml_text(user_sid),
+        priority = TASK_PRIORITY,
+        exe = xml_text(&exe.to_string_lossy()),
+        args = xml_text(&args),
+        dir = xml_text(&dir.to_string_lossy()),
+    )
+}
+
+/// Who may do what with the task: administrators and the system everything, the user read it (to
+/// show the option without administrator rights). Nothing is inherited from the folder.
+fn task_permissions(user_sid: &str) -> String {
+    format!("D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FR;;;{})", user_sid)
+}
+
+/// `s` between double quotes for a command line. Backslashes before the closing quote are doubled,
+/// or it would read as a quote in the text ("C:\" would).
+fn quote_arg(s: &str) -> String {
+    let trailing = s.len() - s.trim_end_matches('\\').len();
+    format!("\"{}{}\"", s, "\\".repeat(trailing))
+}
+
+fn xml_text(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// Puts a copy of `me` in `dir`, unless the one there is the same. The one there may be running
+/// (the background watch started with Windows): it is renamed then, and deleted when Windows
+/// restarts.
+fn install_copy(me: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let target = dir.join(ADMIN_EXE);
+    if same_content(me, &target) {
+        return Ok(target);
+    }
+    let fail = |e: std::io::Error| format!("Cannot copy DeltaScope to {}: {}", dir.display(), e);
+    fs::create_dir_all(dir).map_err(fail)?;
+    let new = dir.join(format!("{}.new", ADMIN_EXE));
+    fs::copy(me, &new).map_err(fail)?;
+    // Not marked as downloaded from the internet
+    let _ = fs::remove_file(format!("{}:Zone.Identifier", new.display()));
+    if target.exists() && fs::remove_file(&target).is_err() {
+        let old = (1..100)
+            .map(|i| dir.join(format!("{}.{}.old", ADMIN_EXE, i)))
+            .find(|p| !p.exists() || fs::remove_file(p).is_ok())
+            .ok_or_else(|| format!("Cannot replace {}", target.display()))?;
+        fs::rename(&target, &old).map_err(fail)?;
+        delete_at_restart(&old);
+    }
+    fs::rename(&new, &target).map_err(fail)?;
+    Ok(target)
+}
+
+/// Deletes the copy and its folder; what is running is deleted when Windows restarts.
+fn remove_copy(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        if fs::remove_file(e.path()).is_err() {
+            delete_at_restart(&e.path());
+        }
+    }
+    if fs::remove_dir(dir).is_err() {
+        delete_at_restart(dir);
+    }
+}
+
+/// The two files hold the same bytes.
+fn same_content(a: &Path, b: &Path) -> bool {
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(x), Ok(y)) if x.len() == y.len() => matches!((fs::read(a), fs::read(b)), (Ok(p), Ok(q)) if p == q),
+        _ => false,
+    }
+}
+
+fn delete_at_restart(p: &Path) {
+    let w = win::wide(&p.to_string_lossy());
+    unsafe { MoveFileExW(w.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
 }
 
 /// Where the logs are written, one CSV file per day (left out of what the monitor watches).
@@ -656,5 +886,89 @@ mod tests {
     fn run_command_names_this_program() {
         let c = run_command().unwrap();
         assert!(c.starts_with('"') && c.ends_with(ARG));
+    }
+
+    /// The Task Scheduler accepts the task as written (nothing is registered): the copy, with the
+    /// data folder quoted even at the root of a drive, at sign-in, with the highest rights,
+    /// without a time limit, at normal priority.
+    #[test]
+    fn the_task_is_accepted() {
+        use windows::Win32::System::TaskScheduler::{TASK_RUNLEVEL_HIGHEST, TASK_RUNLEVEL_TYPE, TASK_VALIDATE_ONLY};
+        let user = crate::scan::exec_traces::current_user_sid().unwrap();
+        let exe = Path::new(r"C:\Program Files\R&D <tools>\DeltaScope.exe");
+        let xml = task_xml(exe, Path::new(r"C:\"), &user);
+        let sddl = task_permissions(&user);
+        let (path, args, dir, level, limit, priority, validated) = with_tasks(|root| unsafe {
+            let svc: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+            let none = VARIANT::default();
+            svc.Connect(&none, &none, &none, &none)?;
+            let def = svc.NewTask(0)?;
+            def.SetXmlText(&BSTR::from(xml.as_str()))?;
+            let action: IExecAction = def.Actions()?.get_Item(1)?.cast()?;
+            let (mut path, mut args, mut dir) = (BSTR::new(), BSTR::new(), BSTR::new());
+            action.Path(&mut path)?;
+            action.Arguments(&mut args)?;
+            action.WorkingDirectory(&mut dir)?;
+            let mut level = TASK_RUNLEVEL_TYPE(0);
+            def.Principal()?.RunLevel(&mut level)?;
+            let (mut limit, mut priority) = (BSTR::new(), 0i32);
+            def.Settings()?.ExecutionTimeLimit(&mut limit)?;
+            def.Settings()?.Priority(&mut priority)?;
+            // Registering a task that runs with the highest rights is for administrators. Only
+            // checked, the task is not registered: there is no registered task to return then
+            let validated = win::is_admin().then(|| {
+                match root.RegisterTask(
+                    &BSTR::from(ADMIN_TASK),
+                    &BSTR::from(xml.as_str()),
+                    TASK_VALIDATE_ONLY.0,
+                    &VARIANT::default(),
+                    &VARIANT::default(),
+                    TASK_LOGON_INTERACTIVE_TOKEN,
+                    &VARIANT::from(sddl.as_str()),
+                ) {
+                    Err(e) if e.code().is_err() => Err(e.message()),
+                    _ => Ok(()),
+                }
+            });
+            let text = |b: &BSTR| b.display().to_string();
+            Ok((text(&path), text(&args), text(&dir), level, text(&limit), priority, validated))
+        })
+        .unwrap();
+        assert_eq!(path, exe.to_string_lossy());
+        assert_eq!(args, r#"--background --data "C:\\""#);
+        assert_eq!(dir, r"C:\Program Files\R&D <tools>");
+        assert_eq!((level, limit.as_str(), priority), (TASK_RUNLEVEL_HIGHEST, "PT0S", TASK_PRIORITY as i32));
+        if let Some(v) = validated {
+            v.unwrap();
+        }
+    }
+
+    #[test]
+    fn arguments_are_quoted() {
+        assert_eq!(quote_arg(r"C:\Users\me\DeltaScope"), r#""C:\Users\me\DeltaScope""#);
+        assert_eq!(quote_arg(r"D:\"), r#""D:\\""#);
+    }
+
+    /// The copy is made once, replaced when this DeltaScope differs, and removed with its folder.
+    #[test]
+    fn the_copy_is_made_replaced_and_removed() {
+        let root = std::env::temp_dir().join(format!("deltascope-admin-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let (one, two, dir) = (root.join("one.exe"), root.join("two.exe"), root.join(ADMIN_FOLDER));
+        fs::write(&one, b"first version").unwrap();
+        fs::write(&two, b"second version").unwrap();
+        let exe = install_copy(&one, &dir).unwrap();
+        assert_eq!(exe, dir.join(ADMIN_EXE));
+        assert_eq!(fs::read(&exe).unwrap(), b"first version");
+        let written = fs::metadata(&exe).unwrap().modified().unwrap();
+        assert_eq!(install_copy(&one, &dir).unwrap(), exe);
+        assert_eq!(fs::metadata(&exe).unwrap().modified().unwrap(), written, "the same program is not copied again");
+        install_copy(&two, &dir).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"second version");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        remove_copy(&dir);
+        assert!(!dir.exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

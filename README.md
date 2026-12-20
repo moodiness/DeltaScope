@@ -312,7 +312,11 @@ from a terminal.
   points out a list not updated for 30 days.
 - **Watching in the background**, from an icon in the notification area: a log of the changes per
   day (30 days kept), copies of new files, a notification for each point of interest, and a
-  snapshot each day (the last 7 kept). It can start with Windows (an option, for your account only).
+  snapshot each day (the last 7 kept). It can start with Windows (an option, for your account only),
+  with administrator rights too: then, set up from DeltaScope run as administrator, a scheduled
+  task ("DeltaScope background watch") starts at sign-in a copy of DeltaScope kept in
+  `C:\Program Files\DeltaScope background watch`, which only administrators can change, with the
+  data of the DeltaScope that set it up. After an update of DeltaScope, "Update the copy" replaces it.
   Its log also names the programs behind the changes of a comparison of two snapshots taken while
   it ran, the daily snapshots included.
 - **Renames and moves**: a file or folder that was renamed or moved is one change ("Renamed from",

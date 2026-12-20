@@ -59,6 +59,10 @@ pub struct LiveTab {
     bg_running: bool,
     bg_with_windows: bool,
     bg_checked: Option<Instant>,
+    /// It starts with Windows with administrator rights: the version of the copy that starts. Read
+    /// less often, from the Task Scheduler.
+    bg_admin: Option<String>,
+    bg_admin_checked: Option<Instant>,
     started: Option<Instant>,
     started_ft: u64,
     ran_for: Duration,
@@ -96,6 +100,8 @@ impl LiveTab {
             bg_running: false,
             bg_with_windows: false,
             bg_checked: None,
+            bg_admin: None,
+            bg_admin_checked: None,
             started: None,
             started_ft: 0,
             ran_for: Duration::ZERO,
@@ -375,7 +381,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         l.bg_with_windows = crate::background::starts_with_windows();
         l.bg_checked = Some(Instant::now());
     }
-    ui.horizontal(|ui| {
+    if l.bg_admin_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+        l.bg_admin = crate::background::starts_as_admin();
+        l.bg_admin_checked = Some(Instant::now());
+    }
+    ui.horizontal_wrapped(|ui| {
         let mut on = l.bg_running;
         if ui
             .checkbox(&mut on, "Watch in the background")
@@ -395,15 +405,52 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
             l.bg_checked = Some(Instant::now() - Duration::from_millis(1500));
         }
-        let mut with_windows = l.bg_with_windows;
+        let mut with_windows = l.bg_with_windows || l.bg_admin.is_some();
         if ui
             .checkbox(&mut with_windows, "Start it with Windows")
-            .on_hover_text("Adds DeltaScope to the programs that start when you sign in (for your account only, without administrator rights: the program behind each change is not named then).")
+            .on_hover_text("Adds DeltaScope to the programs that start when you sign in, for your account only. Without administrator rights, the program behind each change is not named.")
             .changed()
         {
-            match crate::background::set_starts_with_windows(with_windows) {
-                Ok(()) => l.bg_with_windows = with_windows,
-                Err(e) => msg = Some(Err(e)),
+            let r = crate::background::set_starts_with_windows(with_windows);
+            let r = if with_windows || l.bg_admin.is_none() { r } else { r.and_then(|_| crate::background::set_starts_as_admin(false)) };
+            if let Err(e) = r {
+                msg = Some(Err(e));
+            }
+            l.bg_checked = None;
+            l.bg_admin_checked = None;
+        }
+        let mut as_admin = l.bg_admin.is_some();
+        if ui
+            .add_enabled(with_windows && crate::win::is_admin(), egui::Checkbox::new(&mut as_admin, "With administrator rights"))
+            .on_hover_text(
+                "Starts it with administrator rights: the program behind each change is named, as when you start it from DeltaScope run as administrator. A scheduled task starts a copy of DeltaScope kept in Program Files, which only administrators can change: a program without administrator rights cannot swap it.",
+            )
+            .on_disabled_hover_text(if with_windows { "Run DeltaScope as administrator to change this." } else { "Tick \"Start it with Windows\" first." })
+            .changed()
+        {
+            let r = if as_admin {
+                crate::background::set_starts_as_admin(true)
+            } else {
+                crate::background::set_starts_as_admin(false).and_then(|_| crate::background::set_starts_with_windows(true))
+            };
+            if let Err(e) = r {
+                msg = Some(Err(e));
+            }
+            l.bg_checked = None;
+            l.bg_admin_checked = None;
+        }
+        // The copy started with Windows stays as it was when DeltaScope is updated
+        if let Some(v) = l.bg_admin.as_deref().filter(|v| crate::update::parse(v).is_some_and(|v| v < crate::update::current())) {
+            let update = ui.add_enabled(crate::win::is_admin(), egui::Button::new(format!("Update the copy ({})", v)).small());
+            if update
+                .on_hover_text("The copy started with Windows is an older version: replace it with this one.")
+                .on_disabled_hover_text("The copy started with Windows is an older version: run DeltaScope as administrator to replace it with this one.")
+                .clicked()
+            {
+                if let Err(e) = crate::background::set_starts_as_admin(true) {
+                    msg = Some(Err(e));
+                }
+                l.bg_admin_checked = None;
             }
         }
         ui.checkbox(&mut app.settings.bg_notify, "Notify points of interest");

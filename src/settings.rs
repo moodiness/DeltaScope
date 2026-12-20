@@ -1,5 +1,6 @@
 //! Portable storage: next to the executable when that folder is writable, otherwise in
-//! Documents\DeltaScope. Holds the snapshots, the user's noise rules and the settings.
+//! Documents\DeltaScope, unless the command line gives the folder (`--data <folder>`). Holds the
+//! snapshots, the user's noise rules and the settings.
 
 use std::fs;
 use std::io::Write;
@@ -10,24 +11,53 @@ use crate::model::SnapshotHeader;
 use crate::snapshot::SnapshotReader;
 
 pub const APP_NAME: &str = "DeltaScope";
+/// The command-line option that gives the folder of the data, followed by the folder: the copy of
+/// DeltaScope that starts with Windows with administrator rights keeps the data of the copy the
+/// user runs.
+pub const DATA_ARG: &str = "--data";
 
-pub(crate) fn documents_dir() -> PathBuf {
+/// A folder Windows knows (Documents, Program Files...).
+fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
     use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{FOLDERID_Documents, SHGetKnownFolderPath};
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
     unsafe {
         let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
-        if SHGetKnownFolderPath(&FOLDERID_Documents, 0, std::ptr::null_mut(), &mut p) == 0 && !p.is_null() {
-            let s = crate::win::from_wide_ptr(p);
-            CoTaskMemFree(p as *const std::ffi::c_void);
-            return PathBuf::from(s);
+        if SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p) != 0 || p.is_null() {
+            return None;
         }
+        let s = crate::win::from_wide_ptr(p);
+        CoTaskMemFree(p as *const std::ffi::c_void);
+        Some(PathBuf::from(s))
     }
-    PathBuf::from(std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\Public".into())).join("Documents")
+}
+
+pub(crate) fn documents_dir() -> PathBuf {
+    known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Documents)
+        .unwrap_or_else(|| PathBuf::from(std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\Public".into())).join("Documents"))
+}
+
+/// "C:\Program Files": only administrators can change what is in it.
+pub(crate) fn program_files_dir() -> PathBuf {
+    known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles).unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+}
+
+/// Takes the data folder option out of the command line, and returns the folder.
+pub fn take_data_arg(args: &mut Vec<String>) -> Option<String> {
+    let i = args.iter().position(|a| a == DATA_ARG)?;
+    let dir = args.get(i + 1).cloned();
+    args.drain(i..(i + 2).min(args.len()));
+    dir
 }
 
 pub fn data_dir() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
+        let mut args: Vec<String> = std::env::args().skip(1).collect();
+        if let Some(d) = take_data_arg(&mut args).filter(|d| !d.is_empty()) {
+            let d = PathBuf::from(d);
+            let _ = fs::create_dir_all(&d);
+            return d;
+        }
         if let Some(exe_dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
             let probe = exe_dir.join(format!(".write-test-{}", std::process::id()));
             if fs::write(&probe, b"").is_ok() {
@@ -287,4 +317,22 @@ pub fn list_snapshots(dir: &str) -> Vec<SnapshotHeader> {
     }
     list.sort_by_key(|s| std::cmp::Reverse(s.created));
     list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_data_option_is_taken_out() {
+        let mut args: Vec<String> = ["--background", "--data", r"C:\Users\me\DeltaScope"].map(String::from).to_vec();
+        assert_eq!(take_data_arg(&mut args).as_deref(), Some(r"C:\Users\me\DeltaScope"));
+        assert_eq!(args, ["--background"]);
+        let mut args: Vec<String> = ["--background", "--data"].map(String::from).to_vec();
+        assert_eq!(take_data_arg(&mut args), None);
+        assert_eq!(args, ["--background"]);
+        let mut args: Vec<String> = vec!["check".into()];
+        assert_eq!(take_data_arg(&mut args), None);
+        assert_eq!(args, ["check"]);
+    }
 }
