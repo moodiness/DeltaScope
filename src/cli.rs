@@ -134,6 +134,16 @@ Usage:
       --in <folder>         Where the snapshots are (default: the Snapshots folder)
       --all-pcs             Also the snapshots taken on other PCs
       --changes             Only the snapshots where it appeared, changed or disappeared
+  DeltaScope-cli save-memory <process ID or program file name>... [--out <folder>]
+                                                    Saves the code found in the memory of these processes
+                                                    (administrators), as the security check finds it: each
+                                                    program or DLL loaded from memory (as it is in memory,
+                                                    and rebuilt as a file), the program that replaced a
+                                                    process's own, and writable and executable memory, with
+                                                    a list of the files and their SHA-256 ("Saved code.txt").
+                                                    Antivirus software may delete these files.
+      --out <folder>        Where to save them (default: a new "Saved code <date time>" folder in the
+                            current folder), one folder per process
   DeltaScope-cli list [--out <folder>]              Lists saved snapshots.
   DeltaScope-cli update-driver-list [--from <file>] Downloads the latest LOLDrivers list of known vulnerable
                                                     and malicious drivers, used by check, compare and monitor.
@@ -290,6 +300,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "network-log" => network_log_cmd(&mut rest),
         "update-driver-list" => update_driver_list(&mut rest),
         "check-update" => check_update(&mut rest),
+        "save-memory" => save_memory(&mut rest),
         "help" | "-h" | "--help" | "/?" | "-?" => {
             say(USAGE);
             Ok(())
@@ -1564,6 +1575,75 @@ fn check_update(a: &mut Args) -> Result<(), Fail> {
         say(&format!("DeltaScope {} is out (this one is {}): {}", update::text(latest), update::text(current), update::release_page(latest)));
     } else {
         say(&format!("No newer version: the latest is DeltaScope {} (this one is {}).", update::text(latest), update::text(current)));
+    }
+    Ok(())
+}
+
+/// Saves the code found in the memory of processes, given by process ID or program file name.
+fn save_memory(a: &mut Args) -> Result<(), Fail> {
+    let out = a.value("--out")?;
+    a.no_unknown_options()?;
+    if a.0.is_empty() {
+        return Err(Fail::Usage("save-memory needs a process ID or a program file name (svchost.exe).".into()));
+    }
+    if !win::is_admin() {
+        return Err(Fail::Error("administrator rights are needed: run DeltaScope-cli from a terminal opened as administrator".into()));
+    }
+    let running = crate::scan::system::process_list();
+    // (process ID, file name of its program)
+    let mut targets: Vec<(u32, String)> = Vec::new();
+    for arg in &a.0 {
+        let name = crate::model::path_file_name(arg);
+        let found: Vec<&(u32, u32, String)> = match arg.parse::<u32>() {
+            Ok(pid) => running.iter().filter(|p| p.0 == pid).collect(),
+            Err(_) => running
+                .iter()
+                .filter(|p| p.2.eq_ignore_ascii_case(name) || p.2.rsplit_once('.').is_some_and(|(stem, ext)| ext.eq_ignore_ascii_case("exe") && stem.eq_ignore_ascii_case(name)))
+                .collect(),
+        };
+        if found.is_empty() {
+            say(&format!("No running process matches {}.", arg));
+        }
+        for p in found {
+            if !targets.iter().any(|t| t.0 == p.0) {
+                targets.push((p.0, p.2.clone()));
+            }
+        }
+    }
+    if targets.is_empty() {
+        return Err(Fail::Error(format!("no running process matches {}", a.0.join(" "))));
+    }
+    let folder = std::path::PathBuf::from(absolute(&out.unwrap_or_else(|| format!("Saved code {}", win::format_filetime_compact(win::filetime_now())))));
+    let (mut files, mut bytes, mut failed) = (0usize, 0u64, 0usize);
+    for (pid, exe) in &targets {
+        let dir = folder.join(format!("{} {}", exe, pid));
+        match crate::scan::memdump::save(*pid, &dir) {
+            Ok(s) => {
+                if s.files.is_empty() && s.missed.is_empty() {
+                    say(&format!("{} (process {}): no code to save was found in this process now.", exe, pid));
+                    continue;
+                }
+                say(&format!("{} (process {}): {}, {}, in {}", exe, pid, text::plural(s.files.len() as u64, "file"), text::size(s.bytes()), s.folder.display()));
+                for f in &s.files {
+                    say(&format!("  {:<60} {:>9}  {}", f.name, text::size(f.size), f.what));
+                }
+                for m in &s.missed {
+                    say(&format!("  Not saved, or not whole: {}", m));
+                }
+                files += s.files.len();
+                bytes += s.bytes();
+            }
+            Err(e) => {
+                say(&format!("{} (process {}): {}", exe, pid, e));
+                failed += 1;
+            }
+        }
+    }
+    if failed == targets.len() {
+        return Err(Fail::Error("nothing could be saved".into()));
+    }
+    if files > 0 {
+        say(&format!("{} ({}) saved in {}, listed with their SHA-256 in each folder's \"{}\".", text::plural(files as u64, "file"), text::size(bytes), folder.display(), crate::scan::memdump::INDEX));
     }
     Ok(())
 }

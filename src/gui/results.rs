@@ -186,7 +186,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 /// Tells the user how an action of a view went.
 pub fn report(app: &mut App, m: Result<String, String>) {
     match m {
-        Ok(s) if s.starts_with("Rule added") || s.starts_with("Brought back") => app.info(s),
+        Ok(s) if s.starts_with("Rule added") || s.starts_with("Brought back") || s.starts_with("No code") => app.info(s),
         Ok(s) => app.info(format!("Saved: {}", s)),
         Err(e) => app.error(e),
     }
@@ -350,6 +350,11 @@ pub fn view(v: &mut ResultsView, ui: &mut egui::Ui, header: bool) -> Option<Resu
     }
     if let (DetailAction::BringBack, Some(c)) = (&detail, v.selected.and_then(|i| v.res.changes.get(i))) {
         msg = Some(crate::recover::bring_back(c).map(|p| format!("Brought back: {}", p)));
+    }
+    if let (DetailAction::SaveCode, Some(c)) = (&detail, v.selected.and_then(|i| v.res.changes.get(i))) {
+        if let Some(m) = changes::save_code(c) {
+            msg = Some(m);
+        }
     }
     if let Some(i) = open {
         if let Err(e) = changes::open_location(&v.res.changes[i]) {

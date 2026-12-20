@@ -18,6 +18,7 @@ pub mod hidden;
 pub mod important_events;
 pub mod jumplist;
 pub mod locked;
+pub mod memdump;
 pub mod memory;
 pub mod mft;
 pub mod policies;

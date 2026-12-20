@@ -11,7 +11,7 @@ use crate::snapshot::SnapshotReader;
 
 pub const APP_NAME: &str = "DeltaScope";
 
-fn documents_dir() -> PathBuf {
+pub(crate) fn documents_dir() -> PathBuf {
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::UI::Shell::{FOLDERID_Documents, SHGetKnownFolderPath};
     unsafe {

@@ -624,6 +624,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if let (DetailAction::BringBack, Some(e)) = (&detail, l.selected.and_then(|i| l.events.get(i))) {
         msg = Some(crate::recover::bring_back(&e.change).map(|p| format!("Brought back: {}", p)));
     }
+    if let (DetailAction::SaveCode, Some(e)) = (&detail, l.selected.and_then(|i| l.events.get(i))) {
+        if let Some(m) = changes::save_code(&e.change) {
+            msg = Some(m);
+        }
+    }
     if let Some(i) = open {
         if let Some(e) = l.events.get(i) {
             if let Err(e) = changes::open_location(&e.change) {
@@ -678,7 +683,7 @@ fn finish(app: &mut App, msg: Option<Result<String, String>>) {
     }
     if let Some(m) = msg {
         match m {
-            Ok(t) if t.starts_with("Rule added") || t.starts_with("Brought back") => app.info(t),
+            Ok(t) if t.starts_with("Rule added") || t.starts_with("Brought back") || t.starts_with("No code") => app.info(t),
             Ok(t) => app.info(format!("Saved: {}", t)),
             Err(e) => app.error(e),
         }

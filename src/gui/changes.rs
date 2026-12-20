@@ -4,8 +4,9 @@
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 
-use super::{flag_color, kind_color, open_regedit, shell_open, show_in_explorer};
-use crate::model::{path_parent, Change, ChangeKind, SEP};
+use super::{flag_color, kind_color, open_file, open_regedit, shell_open, show_in_explorer};
+use crate::model::{path_file_name, path_parent, Change, ChangeKind, SEP};
+use crate::scan::memdump;
 use crate::program_filter::ProgramFilter;
 use crate::{compare, etw, rules, text};
 
@@ -514,6 +515,8 @@ pub enum DetailAction {
     History,
     /// Show what changed in a text file, line by line.
     TextDiff,
+    /// Save the code found in the memory of the processes of a "memory" change to files.
+    SaveCode,
 }
 
 /// The program picked in the list's or the details' menu.
@@ -681,6 +684,14 @@ pub fn details(ui: &mut egui::Ui, c: &Change, header_extra: Option<String>, kind
                     action = DetailAction::BringBack;
                 }
             }
+            if memdump::processes_of(c).is_some() && here {
+                // Whether the processes still run is checked on click, not at each frame
+                let tip = "Writes the code found in the memory of these processes, while they run (programs and DLLs loaded from memory, writable and executable memory), to files in a folder you pick, with a list of their SHA-256, to scan them or open them in a disassembler. Antivirus software may react to these files: such code is often malware.";
+                let why = "Administrator rights are needed: run DeltaScope as administrator";
+                if ui.add_enabled(crate::win::is_admin(), egui::Button::new("Save the code to files…")).on_hover_text(tip).on_disabled_hover_text(why).clicked() {
+                    action = DetailAction::SaveCode;
+                }
+            }
             if ui.button("Copy path").clicked() {
                 ui.ctx().copy_text(c.path.clone());
             }
@@ -705,6 +716,57 @@ pub fn details(ui: &mut egui::Ui, c: &Change, header_extra: Option<String>, kind
         );
     });
     action
+}
+
+/// Saves the code found in the memory of the processes of a "memory" change that still run, each
+/// in a folder of its own ("<program> <process ID>") inside a folder the user picks, and opens it
+/// in Explorer when something was saved. None when no folder was picked.
+pub fn save_code(c: &Change) -> Option<Result<String, String>> {
+    let (program, pids) = memdump::processes_of(c)?;
+    let pids: Vec<u32> = pids.into_iter().filter(|&p| memdump::runs(p, &program)).collect();
+    if pids.is_empty() {
+        return Some(Err("These processes are no longer running".into()));
+    }
+    let folder = rfd::FileDialog::new().set_title("Folder to save the code in").set_directory(crate::settings::documents_dir()).pick_folder()?;
+    let name = path_file_name(&program);
+    let count = pids.len();
+    let (mut saved, mut failed) = (Vec::new(), Vec::new());
+    for pid in pids {
+        match memdump::save(pid, &folder.join(format!("{} {}", name, pid))) {
+            Ok(s) => saved.push(s),
+            Err(e) => failed.push(format!("process {}: {}", pid, e)),
+        }
+    }
+    let missed: Vec<String> = saved.iter().flat_map(|s| s.missed.iter().cloned()).collect();
+    saved.retain(|s| !s.files.is_empty());
+    if saved.is_empty() {
+        if failed.is_empty() && missed.is_empty() {
+            let these = if count == 1 { "this process" } else { "these processes" };
+            return Some(Ok(format!("No code to save was found in {} now", these)));
+        }
+        let reasons: Vec<String> = failed.into_iter().chain(missed).collect();
+        return Some(Err(format!("Nothing could be saved: {}", reasons.join("; "))));
+    }
+    let files: usize = saved.iter().map(|s| s.files.len()).sum();
+    let shown = if saved.len() == 1 { saved[0].folder.clone() } else { folder };
+    let bytes: u64 = saved.iter().map(|s| s.bytes()).sum();
+    let mut msg = format!(
+        "{} ({}) from the memory of {} in {}",
+        text::plural(files as u64, "file"),
+        text::size(bytes),
+        text::plural_of(saved.len() as u64, "process", "processes"),
+        shown.display()
+    );
+    if !missed.is_empty() {
+        msg.push_str(&format!("; some code could not be read or saved whole (see {})", memdump::INDEX));
+    }
+    if !failed.is_empty() {
+        msg.push_str(&format!("; not saved: {}", failed.join("; ")));
+    }
+    if let Err(e) = open_file(&shown.to_string_lossy()) {
+        msg.push_str(&format!("; {}", e));
+    }
+    Some(Ok(msg))
 }
 
 /// The "mark as noise" dialog. Returns the pattern to add when the user confirms.

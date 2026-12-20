@@ -18,7 +18,8 @@
 //! this; injected payloads are larger, and DLLs loaded from memory are found by their header).
 //!
 //! Only the first kilobyte of a region is ever read (to recognize a program's header): memory is
-//! never copied nor kept. Without administrator rights, one item says "(could not be read)".
+//! never copied nor kept. The code itself is saved to files only when the user asks for it, one
+//! process at a time (`memdump`). Without administrator rights, one item says "(could not be read)".
 //! Items are keyed by program and finding, so that they stay the same from one scan to the next;
 //! process IDs, sizes and addresses change at each start and are not compared.
 
@@ -327,7 +328,7 @@ pub fn compiles_code(program: &str, modules: &[String]) -> bool {
 }
 
 /// Path of a process's program: Win32 (flags 0) or native ("\Device\HarddiskVolume3\...").
-fn image_name(h: HANDLE, flags: u32) -> Option<String> {
+pub(super) fn image_name(h: HANDLE, flags: u32) -> Option<String> {
     let mut buf = vec![0u16; 32768];
     let mut len = buf.len() as u32;
     // SAFETY: the buffer is writable for `len` characters.
@@ -369,7 +370,7 @@ fn mapped_name(h: HANDLE, address: usize) -> Option<String> {
 }
 
 /// The first bytes of memory at an address.
-fn read_header(h: HANDLE, address: usize) -> Option<Vec<u8>> {
+pub(super) fn read_header(h: HANDLE, address: usize) -> Option<Vec<u8>> {
     let mut b = vec![0u8; HEADER_SIZE];
     let mut got = 0usize;
     // SAFETY: the buffer is writable for HEADER_SIZE bytes.
@@ -450,6 +451,78 @@ fn replaced(h: HANDLE, base: usize, native: Option<&str>, program: &str, dev: &D
     }
 }
 
+/// The image base of a process when the memory there is not the program it was started from
+/// (process hollowing), as a finding whose only address is that image base.
+pub(super) fn hollowed(h: HANDLE, program: &str, dev: &DeviceMap) -> Option<Finding> {
+    let native = image_name(h, PROCESS_NAME_NATIVE);
+    image_base(h).and_then(|base| replaced(h, base, native.as_deref(), program, dev))
+}
+
+/// Writable and executable memory is a finding in this process: its program does not compile
+/// code while it runs, nor is it run by the emulator of an ARM64 PC (which translates the code of
+/// x64 and x86 programs into such memory).
+pub(super) fn flags_writable(h: HANDLE, program: &str) -> bool {
+    let emulated = || *ARM64_PC && image_base(h).and_then(|b| read_header(h, b)).and_then(|b| pe_machine(&b)).is_some_and(|m| m != IMAGE_FILE_MACHINE_ARM64);
+    !compiles_code(program, &module_names(h)) && !emulated()
+}
+
+/// A region of a process's memory that a finding is about.
+pub(super) struct Region<'a> {
+    /// Code loaded from memory, or writable and executable memory.
+    pub kind: Kind,
+    pub start: usize,
+    pub size: usize,
+    /// Where the allocation it belongs to starts: where the program's header is, for code loaded
+    /// from memory.
+    pub alloc: usize,
+    /// What that header says ("DLL of 120 KB"), for code loaded from memory.
+    pub what: &'a str,
+}
+
+/// Walks the address space of a process (opened with PROCESS_QUERY_INFORMATION and
+/// PROCESS_VM_READ) and calls `found` for each executable region of code loaded from memory and
+/// each private writable and executable region. A region can be both. Whether writable and
+/// executable memory is a finding depends on the program (`flags_writable`). Returns the number
+/// of regions looked at.
+pub(super) fn walk(h: HANDLE, mut found: impl FnMut(Region)) -> usize {
+    // Allocation base -> what its header says (None: not a program's header)
+    let mut headers: HashMap<usize, Option<String>> = HashMap::new();
+    let mut address = 0usize;
+    let mut walked = 0usize;
+    while walked < MAX_REGIONS {
+        walked += 1;
+        // SAFETY: `mbi` is a writable MEMORY_BASIC_INFORMATION.
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { zeroed() };
+        if unsafe { VirtualQueryEx(h, address as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let (start, size) = (mbi.BaseAddress as usize, mbi.RegionSize);
+        if mbi.State == MEM_COMMIT && mbi.Type != MEM_IMAGE && is_executable(mbi.Protect) {
+            let alloc = mbi.AllocationBase as usize;
+            if mbi.Type == MEM_PRIVATE && is_writable_executable(mbi.Protect) {
+                found(Region { kind: Kind::Writable, start, size, alloc, what: "" });
+            }
+            let header = headers.entry(alloc).or_insert_with(|| {
+                // Memory mapped from a file is explained by that file
+                let from_file = mbi.Type == MEM_MAPPED && mapped_name(h, alloc).is_some();
+                if from_file {
+                    None
+                } else {
+                    read_header(h, alloc).and_then(|b| pe_header(&b))
+                }
+            });
+            if let Some(what) = header.as_deref() {
+                found(Region { kind: Kind::FromMemory, start, size, alloc, what });
+            }
+        }
+        match start.checked_add(size) {
+            Some(next) if next > address => address = next,
+            _ => break,
+        }
+    }
+    walked
+}
+
 /// Looks at the memory of one process. None when it cannot be opened (protected processes) or
 /// has no program file (minimal processes such as Registry or Memory Compression).
 fn scan_process(pid: u32, dev: &DeviceMap) -> Option<ProcessFindings> {
@@ -459,61 +532,30 @@ fn scan_process(pid: u32, dev: &DeviceMap) -> Option<ProcessFindings> {
         return None;
     }
     let program = image_name(h.0, 0)?;
-    let native = image_name(h.0, PROCESS_NAME_NATIVE);
     let mut from_memory = Finding::new(Kind::FromMemory);
     let mut writable = Finding::new(Kind::Writable);
-    // Allocation base -> what its header says (None: not a program's header)
-    let mut headers: HashMap<usize, Option<String>> = HashMap::new();
-    let mut address = 0usize;
-    let mut walked = 0usize;
-    while walked < MAX_REGIONS {
-        walked += 1;
-        // SAFETY: `mbi` is a writable MEMORY_BASIC_INFORMATION.
-        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { zeroed() };
-        if unsafe { VirtualQueryEx(h.0, address as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
-            break;
+    let walked = walk(h.0, |r| {
+        if r.kind == Kind::Writable {
+            writable.add(r.start as u64, r.size as u64);
+            return;
         }
-        let (start, size) = (mbi.BaseAddress as usize, mbi.RegionSize);
-        if mbi.State == MEM_COMMIT && mbi.Type != MEM_IMAGE && is_executable(mbi.Protect) {
-            if mbi.Type == MEM_PRIVATE && is_writable_executable(mbi.Protect) {
-                writable.add(start as u64, size as u64);
-            }
-            let alloc = mbi.AllocationBase as usize;
-            let header = headers.entry(alloc).or_insert_with(|| {
-                // Memory mapped from a file is explained by that file
-                let from_file = mbi.Type == MEM_MAPPED && mapped_name(h.0, alloc).is_some();
-                if from_file {
-                    None
-                } else {
-                    read_header(h.0, alloc).and_then(|b| pe_header(&b))
-                }
-            });
-            if let Some(what) = header {
-                if !from_memory.addresses.contains(&(alloc as u64)) && from_memory.addresses.len() < MAX_ADDRESSES {
-                    from_memory.addresses.push(alloc as u64);
-                }
-                from_memory.regions += 1;
-                from_memory.bytes += size as u64;
-                if from_memory.detail.is_none() {
-                    from_memory.detail = Some(what.clone());
-                }
-            }
+        if !from_memory.addresses.contains(&(r.alloc as u64)) && from_memory.addresses.len() < MAX_ADDRESSES {
+            from_memory.addresses.push(r.alloc as u64);
         }
-        match start.checked_add(size) {
-            Some(next) if next > address => address = next,
-            _ => break,
+        from_memory.regions += 1;
+        from_memory.bytes += r.size as u64;
+        if from_memory.detail.is_none() {
+            from_memory.detail = Some(r.what.to_string());
         }
-    }
+    });
     let mut findings = Vec::new();
     if from_memory.regions > 0 {
         findings.push(from_memory);
     }
-    if let Some(f) = image_base(h.0).and_then(|base| replaced(h.0, base, native.as_deref(), &program, dev)) {
+    if let Some(f) = hollowed(h.0, &program, dev) {
         findings.push(f);
     }
-    // On an ARM64 PC, x64 and x86 programs run through an emulator that translates their code
-    let emulated = || *ARM64_PC && image_base(h.0).and_then(|b| read_header(h.0, b)).and_then(|b| pe_machine(&b)).is_some_and(|m| m != IMAGE_FILE_MACHINE_ARM64);
-    if writable.regions > 0 && !compiles_code(&program, &module_names(h.0)) && !emulated() {
+    if writable.regions > 0 && flags_writable(h.0, &program) {
         findings.push(writable);
     }
     Some(ProcessFindings { pid, program, findings, walked })
