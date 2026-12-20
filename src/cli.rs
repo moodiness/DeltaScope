@@ -121,11 +121,11 @@ Usage:
                                                     created and modified, folders created, registry keys
                                                     changed, programs run, important events, files opened,
                                                     commands typed, devices plugged in and removed, BITS
-                                                    transfers.
+                                                    transfers, program crashes.
       --day <2026-12-18>    Lists what happened that day, newest first (default: a count per day)
       --days <n>            The last n days with something (default 30)
-      --only <kinds>        files, folders, registry, programs, events, opened, commands, devices, bits
-                            (comma-separated)
+      --only <kinds>        files, folders, registry, programs, events, opened, commands, devices, bits,
+                            crashes (comma-separated)
       --find <text>         With --day: only the paths and names containing this text
       --limit <n>           Prints at most n entries (default 1000)
   DeltaScope-cli history <file, folder or key> [options]
@@ -1306,9 +1306,10 @@ fn timeline_cmd(a: &mut Args) -> Result<(), Fail> {
                 "commands" => &[What::CommandTyped],
                 "devices" => &[What::DeviceConnected, What::DeviceRemoved],
                 "bits" => &[What::Transfer],
+                "crashes" => &[What::Crash],
                 _ => {
                     return Err(Fail::Usage(format!(
-                        "--only takes files, folders, registry, programs, events, opened, commands, devices or bits, not {}",
+                        "--only takes files, folders, registry, programs, events, opened, commands, devices, bits or crashes, not {}",
                         k
                     )))
                 }

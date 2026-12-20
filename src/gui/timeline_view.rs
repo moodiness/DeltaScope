@@ -122,6 +122,10 @@ fn detail_text(c: &Contents, m: &Moment) -> String {
                     "devices" => parts.extend(["Kind", "Serial number"].iter().filter_map(|k| it.get(k)).filter(|v| !v.is_empty()).map(|v| v.to_string())),
                     "bits" => parts.extend(["Type", "State", "Owner"].iter().filter_map(|k| it.get(k)).filter(|v| !v.is_empty()).map(|v| v.to_string())),
                     "commands" => parts.extend(it.get("Seen by").map(|s| s.to_string())),
+                    "crashes" => {
+                        use crate::scan::crashes::{EVENT, EXCEPTION_CODE, FAULT_MODULE};
+                        parts.extend([EVENT, FAULT_MODULE, EXCEPTION_CODE].iter().filter_map(|k| it.get(k)).map(|v| v.to_string()));
+                    }
                     _ => parts.extend(it.get("Summary").or_else(|| it.get("Event")).map(|s| s.to_string())),
                 }
                 parts.join("  ·  ")

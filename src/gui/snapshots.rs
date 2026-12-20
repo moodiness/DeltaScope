@@ -185,7 +185,7 @@ fn new_snapshot(app: &mut App, ui: &mut egui::Ui) {
         ui.checkbox(&mut s.system, RichText::new("System").strong());
         ui.label(
             RichText::new(
-                "Services with every detail (DLL, recovery, triggers, permissions), drivers and the drivers loaded in the kernel, file system filters, scheduled tasks, autostart entries, local accounts and groups, saved credentials (never a password), Group Policy, the security policy, running processes, their DLLs and the code in their memory, open ports, firewall rules, certificates and trust providers, installed programs, apps and WSL distributions, WMI subscriptions, antivirus exclusions, hosts file, environment, programs run, network use by program, folders opened.",
+                "Services with every detail (DLL, recovery, triggers, permissions), drivers and the drivers loaded in the kernel, file system filters, scheduled tasks, autostart entries, local accounts and groups, saved credentials (never a password), Group Policy, the security policy, running processes, their DLLs and the code in their memory, open ports, firewall rules, certificates and trust providers, installed programs, apps and WSL distributions, WMI subscriptions, antivirus exclusions, hosts file, environment, programs run, network use by program, folders opened, program crashes.",
             )
             .small()
             .weak(),

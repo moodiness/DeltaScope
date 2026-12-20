@@ -57,7 +57,8 @@ const JUMP_LIST_APPS: &[(&str, &str)] = &[
 
 /// The categories read for the current account only without administrator rights, with the
 /// property that names the account of an item.
-const PER_ACCOUNT: &[(&str, &str)] = &[("bits", "Owner"), ("commands", ACCOUNT), ("opened", ACCOUNT), ("shellbags", ACCOUNT), ("wsl", ACCOUNT)];
+const PER_ACCOUNT: &[(&str, &str)] =
+    &[("bits", "Owner"), ("commands", ACCOUNT), ("opened", ACCOUNT), ("shellbags", ACCOUNT), ("wsl", ACCOUNT), ("crashes", ACCOUNT)];
 
 /// The account this program runs as, named as `policies::account_name` names accounts.
 pub fn current_account() -> String {
@@ -101,16 +102,16 @@ pub fn drop_other_accounts(sa: &mut Vec<SysItem>, sb: &mut Vec<SysItem>) -> Vec<
 // Accounts
 // =================================================================================================
 
-struct Account {
-    name: String,
-    profile: PathBuf,
+pub(super) struct Account {
+    pub(super) name: String,
+    pub(super) profile: PathBuf,
     current: bool,
 }
 
 /// The accounts whose files can be read: the current one, and every profile of the PC with
 /// administrator rights (Windows' own service accounts too). The second value says whether
 /// every account was read.
-fn accounts() -> (Vec<Account>, bool) {
+pub(super) fn accounts() -> (Vec<Account>, bool) {
     let sid = super::exec_traces::current_user_sid().unwrap_or_default();
     let mut v = Vec::new();
     if let Some(p) = std::env::var_os("USERPROFILE") {

@@ -291,6 +291,12 @@ pub fn run_without_log(path_a: &str, path_b: &str, p: &ScanProgress, check_signa
                     .into(),
             );
         }
+        if crate::scan::crashes::drop_unread(&mut sa, &mut sb) {
+            res.warnings.push(
+                "Some folders of crash reports could be read in only one of the two snapshots: the program crashes they hold are not compared."
+                    .into(),
+            );
+        }
         if crate::scan::traces::drop_unread_shadows(&mut sa, &mut sb) {
             res.warnings.push(
                 "Shadow copies can only be read as administrator, and only one of the two snapshots could read them: they are not compared."
@@ -1475,6 +1481,7 @@ const RECORDED_SINCE: &[(Version, &str, &[&str], &str)] = &[
     (Release("1.5.0"), "trust", &[], ""),
     (Release("1.5.0"), "srum", &[], ""),
     (Release("1.5.0"), "shellbags", &[], ""),
+    (Release("1.8.0"), "crashes", &[], ""),
 ];
 
 /// A version of DeltaScope, in the order they came out: the development versions (2.0 to 2.5)
@@ -1791,6 +1798,7 @@ pub fn sys_change(it: &SysItem, kind: ChangeKind) -> Change {
         "executed" => &["Last run", "Runs", "Seen by", "Accounts"],
         "srum" => &[crate::scan::srum::SENT, crate::scan::srum::RECEIVED, crate::scan::srum::NETWORKS],
         "shellbags" => &[crate::scan::recent::LAST_OPENED, crate::scan::shellbags::DRIVE, crate::scan::shellbags::STILL_THERE],
+        "crashes" => &[crate::scan::crashes::PROGRAM, crate::scan::crashes::EVENT, crate::scan::crashes::FAULT_MODULE],
         "bits" => &[crate::scan::bits::PROGRAM, crate::scan::bits::FILES, "Owner"],
         "devices" => &["Name", crate::scan::devices::KIND, crate::scan::devices::FIRST_INSTALLED],
         "commands" => &[crate::scan::recent::TYPED_IN, crate::scan::recent::ACCOUNT],
@@ -1880,6 +1888,7 @@ pub fn classify(changes: &mut [Change]) {
         "executed" => crate::scan::executed::classify(c),
         "srum" => crate::scan::srum::classify(c),
         "shellbags" => crate::scan::shellbags::classify(c),
+        "crashes" => crate::scan::crashes::classify(c),
         "commands" | "opened" => crate::scan::recent::classify(c),
         "protection" | "network" | "updates" => {
             if let Some(r) = crate::scan::protection::change_reason(c) {
@@ -2654,6 +2663,7 @@ mod tests {
         assert!(Dev("2.5.0").before(Release("1.0.0")) && !Release("1.0.0").before(Dev("2.5.0")));
         assert!(Release("1.4.0").before(Release("1.5.0")) && Release("1.9.0").before(Release("1.10.0")));
         assert!(!recorded_by(&release("1.4.0"), "srum") && recorded_by(&release("1.5.0"), "srum") && !recorded_by(&dev("2.5.0"), "srum"));
+        assert!(!recorded_by(&release("1.7.0"), "crashes") && recorded_by(&release("1.8.0"), "crashes"));
     }
 
     /// Writes a snapshot of system items only, for the tests that compare whole snapshots.

@@ -6,6 +6,7 @@ pub mod amcache;
 pub mod autoruns;
 pub mod bits;
 pub mod cfb;
+pub mod crashes;
 pub mod credentials;
 pub mod devices;
 pub mod erased;

@@ -54,6 +54,7 @@ pub const CATEGORIES: &[(&str, &str)] = &[
     ("commands", "Commands typed"),
     ("opened", "Files opened recently"),
     ("shellbags", "Folders opened"),
+    ("crashes", "Program crashes"),
     ("events", "Important events"),
     // Seen only by the live monitor, as administrator (its event trace)
     ("threads", "Threads started in another program"),
@@ -91,6 +92,8 @@ const VOLATILE: &[(&str, &[&str])] = &[
     ("credentials", &["Last written"]),
     // A new process, a few more pages: the program and the finding are what counts
     ("memory", &["Process IDs", "Regions", "Size", "Addresses"]),
+    // Windows moves a report from its queue to its archive once it is sent
+    ("crashes", &["Report folder"]),
 ];
 
 /// Added to the failure program of a service when no failure action runs it.
@@ -928,6 +931,7 @@ pub fn audit_reason_on(c: &Change, disk: &Disk) -> Option<&'static str> {
         "events" => crate::scan::events::reason(it),
         "srum" => crate::scan::srum::reason(it),
         "shellbags" => crate::scan::shellbags::reason(it),
+        "crashes" => crate::scan::crashes::reason(it),
         "tasks" => script_reason(&prop("Actions")),
         "bits" => crate::scan::bits::reason(it),
         "devices" => crate::scan::devices::reason(it),

@@ -146,6 +146,7 @@ pub fn scan_categories(categories: &[&str], progress: &ScanProgress) -> Vec<SysI
             "commands" => |col| super::recent::commands().into_iter().for_each(|it| col.push(it)),
             "opened" => |col| super::recent::opened().into_iter().for_each(|it| col.push(it)),
             "shellbags" => |col| super::shellbags::folders_opened().into_iter().for_each(|it| col.push(it)),
+            "crashes" => |col| super::crashes::items().into_iter().for_each(|it| col.push(it)),
             "processes" => processes,
             "modules" => modules,
             "ports" => ports,

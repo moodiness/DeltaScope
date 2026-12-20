@@ -1,6 +1,6 @@
 //! What happened on a PC, day by day, as one snapshot tells it: files created and modified,
 //! folders created, registry keys changed, programs run, the important events of its logs, files
-//! opened, commands typed, devices plugged in and removed, and BITS transfers.
+//! opened, commands typed, devices plugged in and removed, BITS transfers, and program crashes.
 //!
 //! Times are local: files and keys are dated in UTC and converted with this PC's time zone; the
 //! dates of system items were written in the local time of the PC that took the snapshot.
@@ -34,10 +34,11 @@ pub enum What {
     DeviceConnected,
     DeviceRemoved,
     Transfer,
+    Crash,
 }
 
 impl What {
-    pub const COUNT: usize = 11;
+    pub const COUNT: usize = 12;
     pub const ALL: [What; What::COUNT] = [
         What::FileCreated,
         What::FileModified,
@@ -50,6 +51,7 @@ impl What {
         What::DeviceConnected,
         What::DeviceRemoved,
         What::Transfer,
+        What::Crash,
     ];
 
     pub fn index(self) -> usize {
@@ -69,6 +71,7 @@ impl What {
             What::DeviceConnected => "Device plugged in",
             What::DeviceRemoved => "Device removed",
             What::Transfer => "BITS transfer",
+            What::Crash => "Program crashed",
         }
     }
 
@@ -86,6 +89,7 @@ impl What {
             What::DeviceConnected => ("device plugged in", "devices plugged in"),
             What::DeviceRemoved => ("device removed", "devices removed"),
             What::Transfer => ("BITS transfer", "BITS transfers"),
+            What::Crash => ("program crash", "program crashes"),
         };
         format!("{} {}", crate::text::num(n), if n == 1 { one } else { many })
     }
@@ -177,6 +181,7 @@ pub fn item_moments(it: &SysItem) -> Vec<(u64, What)> {
             v.extend(first.into_iter().chain(last).map(|t| (t, What::FileOpened)));
         }
         "commands" => v.extend(it.get(LAST_TYPED).and_then(parse_local).map(|t| (t, What::CommandTyped))),
+        "crashes" => v.extend(it.get(crate::scan::crashes::TIME).and_then(parse_local).map(|t| (t, What::Crash))),
         "devices" => {
             let last = it.get(LAST_CONNECTED).and_then(parse_local);
             let first = it.get(FIRST_INSTALLED).and_then(parse_local).filter(|f| Some(*f) != last);
@@ -208,10 +213,11 @@ pub fn item_moment_name(it: &SysItem, time: u64, what: What) -> Option<&'static 
     }
 }
 
-/// The name of a system item in the timeline: events without the time their key starts with.
+/// The name of a system item in the timeline: events and crashes without the time their key
+/// starts with.
 pub fn item_name(it: &SysItem) -> &str {
     match it.key.split_once(" · ") {
-        Some((_, rest)) if it.category == "events" => rest,
+        Some((_, rest)) if it.category == "events" || it.category == "crashes" => rest,
         _ => &it.key,
     }
 }
@@ -362,6 +368,10 @@ mod tests {
         let mut cleared = SysItem::new("eventlogs", "System");
         cleared.set("Last cleared", "2026-12-18 01:03:43 by PC\\user");
         assert_eq!(item_moments(&cleared).len(), 1);
+        let mut crash = SysItem::new("crashes", "2026-12-18 13:00:00 · game.exe (fa153823)");
+        crash.set(crate::scan::crashes::TIME, "2026-12-18 13:00:00");
+        assert_eq!(item_moments(&crash), vec![(parse_local("2026-12-18 13:00:00").unwrap(), What::Crash)]);
+        assert_eq!(item_name(&crash), "game.exe (fa153823)");
         assert!(item_moments(&SysItem::new("services", "x")).is_empty());
     }
 }
