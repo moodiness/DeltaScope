@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.9.0](https://github.com/moodiness/DeltaScope/compare/v1.8.1...v1.9.0) (2026-12-20)
+
+
+### Features
+
+* **background:** start the background watch with Windows with administrator rights ([2ecbb66](https://github.com/moodiness/DeltaScope/commit/2ecbb665ca6dbb638c3e636d84171235dfe5e705))
+
 ## [1.8.1](https://github.com/moodiness/DeltaScope/compare/v1.8.0...v1.8.1) (2026-12-20)
 
 
