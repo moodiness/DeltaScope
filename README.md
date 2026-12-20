@@ -111,10 +111,13 @@ from a terminal.
   compatibility cache (ShimCache) and, as administrator, Amcache, the inventory of programs Windows
   keeps for its compatibility checks, with the SHA-1, product, publisher, version, size and link
   date of each program and when Windows recorded it (recent versions of Windows 11 keep them in a
-  database next to Amcache.hve, `InventoryApplicationFile.db`, read too). ShimCache and Amcache
-  tell that a program was on the PC, not that it ran: a program only they list says so. Amcache
-  is kept open by Windows: it is copied with its logs into a temporary folder, read there, and the
-  copy deleted.
+  database next to Amcache.hve, `InventoryApplicationFile.db`, read too), and, on Windows 11 22H2
+  and later, the Program Compatibility Assistant (PCA, in `Windows\appcompat\pca`): the last launch
+  of each program started from Explorer ("Launched (PCA)"), and what it noticed about the programs
+  it watched (an installer that failed...). PCA keeps its lists when the event logs are cleared or
+  Prefetch is off. ShimCache and Amcache tell that a program was on the PC, not that it ran: a
+  program only they list says so. Amcache is kept open by Windows: it is copied with its logs into
+  a temporary folder, read there, and the copy deleted.
   A comparison shows the programs run since the first snapshot, and flags those run from a
   temporary folder or a place where programs do not belong, and tools attackers often use
   (mshta, certutil, bitsadmin, vssadmin, wbadmin, PsExec, ProcDump, Mimikatz, cmstp).
@@ -135,6 +138,20 @@ from a terminal.
   exists. The current user's, and as administrator those of the other users signed in. A
   comparison shows the folders opened for the first time, and flags folders of an administrative
   share of another PC (C$, ADMIN$).
+- **Program crashes**: the reports Windows Error Reporting keeps of the programs that crashed or
+  stopped responding, which stay after the event logs are cleared and when Prefetch is off: when,
+  the program and its version, what happened (stopped working, stopped responding...), the module
+  the crash happened in, the exception code with what the common ones mean (access violation,
+  security check failure or fail fast, heap corruption, stack overflow, breakpoint) and where in
+  the module, and the report folder. Read from `ReportArchive` and `ReportQueue` in
+  `%ProgramData%\Microsoft\Windows\WER` and in each account's `AppData\Local\Microsoft\Windows\WER`
+  (the current account's, and as administrator those of every account); the newest 2,000 reports.
+  The memory dumps next to some reports are not read, and nothing is sent. A crash in code that
+  belongs to no DLL or program file (Windows names the module "unknown", or a "StackHash" bucket
+  called from no module either) is flagged: code injected into a program often crashes this way.
+  In a program that compiles code as it runs (a browser engine, .NET, Java), its own compiled code
+  can crash this way too: the crash says so ("Compiles code"). A comparison shows only the new
+  crashes that are flagged; the others come and go.
 - **Important events** of the event logs, the last 30 days: services installed, logs cleared,
   scheduled tasks created or changed, accounts created, changed, given a new password by another
   account or added to powerful groups (Administrators, Backup Operators, Remote Desktop
@@ -162,8 +179,8 @@ from a terminal.
   way.
 - **Timeline**: what happened on a PC day by day, from one snapshot: files created and modified,
   folders created, registry keys changed, programs run, important events, files opened, commands
-  typed, devices plugged in and removed, and BITS transfers ("Timeline" in "Browse snapshot",
-  `DeltaScope-cli timeline`).
+  typed, devices plugged in and removed, BITS transfers, and program crashes ("Timeline" in
+  "Browse snapshot", `DeltaScope-cli timeline`).
 - **Suspicious files**, whatever changed: names that hide their real extension (right-to-left
   characters, `invoice.pdf.exe`), programs in places where programs do not belong or named like a
   Windows program somewhere else, hidden programs, programs hidden in alternate data streams, and
@@ -504,11 +521,12 @@ only it lists, and says so.
 
 Only administrators can see which program made each change, list and make shadow copies, and read
 the Security and Sysmon event logs and whether LSA protection runs. Programs run: the Prefetch
-files, BAM and Amcache can only be read as administrator; UserAssist and the compatibility cache
-are read either way. The network use by program (SRUM) can only be read as administrator, and the
-folders opened of other accounts too. Amcache.hve and SRUDB.dat are kept open by Windows: they are
-read through Windows when it shares them, otherwise straight from the disk (NTFS drives), into a
-temporary folder that is deleted afterwards; the originals are never written to.
+files, BAM, Amcache and PCA can only be read as administrator; UserAssist and the compatibility
+cache are read either way. The network use by program (SRUM) can only be read as administrator,
+and the folders opened and program crashes of other accounts too. Amcache.hve and SRUDB.dat are
+kept open by Windows: they are read through Windows when it shares them, otherwise straight from
+the disk (NTFS drives), into a temporary folder that is deleted afterwards; the originals are
+never written to.
 Windows writes no Prefetch files when the SysMain service is disabled, and no UserAssist entries
 when "Let Windows track app launches" is off: the snapshot says so.
 Network activity: as administrator every packet is counted and the names looked up are seen;
