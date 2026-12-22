@@ -71,14 +71,14 @@ fn attach_from(res: &mut CompareResult, dir: &Path, p: &ScanProgress) {
     for c in res.changes.iter().filter(|c| unnamed(c)) {
         let label = rules::label(&c.category);
         for path in paths(c) {
-            wanted.entry(key(label, path)).or_default();
+            wanted.entry(key(label, &path)).or_default();
         }
     }
     let Some((first, last)) = read(&files, &window, &mut wanted, p) else { return };
     let mut named = 0u64;
     for c in res.changes.iter_mut().filter(|c| unnamed(c)) {
         let label = rules::label(&c.category);
-        let Some(seen) = paths(c).find_map(|path| wanted.get(&key(label, path)).filter(|s| !s.programs.is_empty())) else { continue };
+        let Some(seen) = paths(c).find_map(|path| wanted.get(&key(label, &path)).filter(|s| !s.programs.is_empty())) else { continue };
         c.info.insert(0, (PROGRAM.to_string(), seen.line()));
         c.info.insert(1, (CHANGED_AT.to_string(), seen.time.clone()));
         named += 1;
@@ -94,8 +94,10 @@ fn unnamed(c: &Change) -> bool {
 }
 
 /// The paths a change is looked up by: its own, then where it was before a rename or a move.
-fn paths(c: &Change) -> impl Iterator<Item = &str> {
-    [c.path.as_str(), c.old_path.as_str()].into_iter().filter(|p| !p.is_empty())
+fn paths(c: &Change) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    [c.path.as_str(), c.old_path.as_str()].into_iter().filter(|p| !p.is_empty()).map(Cow::Borrowed)
+        .chain(crate::identity::log_path(c).map(Cow::Owned))
 }
 
 /// The key of a row or a change: its category label, and its path folded to upper case with the

@@ -6,6 +6,7 @@ mod changes;
 mod diff_view;
 mod folders;
 mod history_view;
+mod identity_view;
 mod actions_ui;
 mod load_view;
 mod network_view;
@@ -332,6 +333,7 @@ fn restart_as_admin() -> Result<(), String> {
 
 pub enum JobOutput {
     Snapshot(Result<String, String>),
+    Identity { result: Result<Box<crate::identity::Inventory>, String>, before: bool },
     Compare { result: Result<Box<CompareResult>, String>, folders: bool, title: String },
     /// A task that ends with a message (updating the list of vulnerable drivers)
     Message(Result<String, String>),
@@ -365,6 +367,7 @@ pub enum Tab {
     Snapshots,
     Results,
     Browse,
+    Identity,
     Live,
     Folders,
 }
@@ -394,6 +397,7 @@ pub struct App {
     snaps: snapshots::SnapshotsTab,
     results: Option<results::ResultsView>,
     browse: browse::BrowseTab,
+    identity: identity_view::IdentityView,
     live: live::LiveTab,
     folders: folders::FoldersTab,
     job: Option<Job>,
@@ -420,6 +424,7 @@ impl App {
             tab: Tab::Snapshots,
             results: None,
             browse: browse::BrowseTab::default(),
+            identity: identity_view::IdentityView::default(),
             job: None,
             history: None,
             diff: None,
@@ -497,6 +502,7 @@ impl App {
         self.tab = match parts.first().copied().unwrap_or("") {
             "results" => Tab::Results,
             "browse" => Tab::Browse,
+            "identity" => Tab::Identity,
             "live" => Tab::Live,
             "folders" => Tab::Folders,
             _ => Tab::Snapshots,
@@ -677,6 +683,10 @@ impl App {
         let secs = job.started.elapsed().as_secs_f64();
         self.job = None;
         match out {
+            JobOutput::Identity { result: Ok(data), before } => {
+                self.identity.loaded(*data, before);
+                self.tab = Tab::Identity;
+            }
             JobOutput::Snapshot(Ok(file)) => {
                 self.snaps.refresh();
                 self.snaps.select_only(&file);
@@ -718,6 +728,7 @@ impl App {
             },
             JobOutput::Snapshot(Err(e))
             | JobOutput::Compare { result: Err(e), .. }
+            | JobOutput::Identity { result: Err(e), .. }
             | JobOutput::Opened(Err(e))
             | JobOutput::History(Err(e))
             | JobOutput::TextDiff(Err(e)) => {
@@ -815,6 +826,7 @@ impl App {
                     (Tab::Snapshots, "Snapshots"),
                     (Tab::Results, "Results"),
                     (Tab::Browse, "Browse snapshot"),
+                    (Tab::Identity, "Identity"),
                     (Tab::Live, live_label),
                     (Tab::Folders, "Compare folders"),
                 ];
@@ -1010,6 +1022,7 @@ impl eframe::App for App {
                 Tab::Snapshots => snapshots::show(self, ui),
                 Tab::Results => results::show(self, ui),
                 Tab::Browse => browse::show(self, ui),
+                Tab::Identity => identity_view::show(self, ui),
                 Tab::Live => live::show(self, ui),
                 Tab::Folders => folders::show(self, ui),
             });

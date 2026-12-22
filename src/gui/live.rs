@@ -294,7 +294,7 @@ impl LiveTab {
         let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
         for &i in &self.filtered {
             let e = &self.events[i];
-            let c = &e.change;
+            let c = &*crate::identity::shared(&e.change);
             writeln!(
                 f,
                 "{},{},{},{},{},{},{},{},{},{},{}\r",
@@ -375,8 +375,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ui.checkbox(&mut l.network, "Network activity").on_hover_text(
                 "Which programs connect to which hosts. As administrator: every packet counted, and the names each program looks up. Otherwise: the connections, read every 2 seconds.",
             );
-            ui.checkbox(&mut l.reads, "Files read").on_hover_text(
-                "As administrator: every file the programs of the program filter read, and the sensitive files (saved passwords and cookies, password vaults, registry hives, SSH and private keys, mailboxes) any program reads. A sensitive file read by a program it does not belong to is a point of interest. It makes the event trace busier.",
+            ui.checkbox(&mut l.reads, "File and ID reads").on_hover_text(
+                "As administrator, with Registry on, Identifier access shows successful registry queries for known IDs and possible app IDs. Also follows every file the programs of the program filter read, and the sensitive files (saved passwords and cookies, password vaults, registry hives, SSH and private keys, mailboxes) any program reads. A sensitive file read by a program it does not belong to is a point of interest. It makes the event trace busier.",
             );
         });
     });
@@ -562,7 +562,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let n = l.read_pane.count();
         let label = if n == 0 { "Files read".to_string() } else { format!("Files read ({})", text::num(n as u64)) };
         ui.selectable_value(&mut l.view, LiveView::Reads, RichText::new(label).strong())
-            .on_hover_text("The files the programs of the program filter read, and the sensitive files any program read (option \"Files read\", administrators)");
+            .on_hover_text("The files the programs of the program filter read, and the sensitive files any program read (option \"File and ID reads\", administrators)");
         let n = l.scripts.count();
         let label = if n == 0 { "Scripts".to_string() } else { format!("Scripts ({})", text::num(n as u64)) };
         ui.selectable_value(&mut l.view, LiveView::Scripts, RichText::new(label).strong())

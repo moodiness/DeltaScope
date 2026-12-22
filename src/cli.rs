@@ -20,9 +20,9 @@ Usage:
   DeltaScope.exe                                    Opens the window.
   DeltaScope-cli snap [name] [options]              Takes a snapshot.
       --root <folder>       Folder or drive to scan (repeatable, default: every fixed drive)
-      --no-files            Do not scan files
-      --no-registry         Do not scan the registry
-      --no-system           Do not scan services, drivers, tasks, processes, ports...
+      --no-files            Skip the file inventory
+      --no-registry         Skip the registry inventory
+      --no-system           Skip system items, including identifiers from settings and the registry
       --no-mft              Never read the NTFS master file table directly (admin only; it also
                             records permissions and creation dates set back)
       --no-efi              Do not read the EFI system partition (read by default as administrator,
@@ -68,7 +68,8 @@ Usage:
                             a name (setup or setup.exe), * and ? as wildcards (*setup*), a folder
                             (C:\Program Files\App) or a process number
       --hide-program <name> Hides the changes made by this program (repeatable; administrators)
-      --reads               Also follows the files read (administrators): every file the --program
+      --reads               Also shows queries for identifiers with Registry enabled (administrators).
+                            Follows the files read (administrators): every file the --program
                             programs read, and the sensitive files (saved passwords and cookies,
                             password vaults, registry hives, SSH and private keys, mailboxes) any
                             program reads; a summary per program and file is printed at the end
@@ -116,6 +117,16 @@ Usage:
       --html, --csv, --json, --undo, --by-program, --include-noise, --verbose, --filter, --no-signatures
                                                     As for compare
       --program, --hide-program    As for monitor
+  DeltaScope-cli identity [now|<snapshot>|<file.dsid>] [options]
+                            Local system and application IDs. Values are hidden by default.
+      --before <file>       Compare with a snapshot or private baseline, including unchanged IDs
+      --save <file.dsid>    Save the full private inventory for later comparison (contains raw IDs)
+      --find <text>         Filter by scope, name or status
+      --changes             Only identifiers known to have changed (requires --before)
+      --summary             Coverage of the full inventory without individual rows
+      --show-values         Reveal values and sources locally in the terminal
+      --csv, --json         Save the filtered rows to a file, with values and sources masked
+      --export-values       Include private values and sources in these exports
   DeltaScope-cli check [<snapshot>] [options]       Security check of the PC as it is now, or of a snapshot
                                                     (taken on this PC or another): what starts with Windows,
                                                     drivers, services, tasks, programs... and what deserves
@@ -311,6 +322,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "monitor" => monitor(&mut rest),
         "record" => record(&mut rest),
         "list" => list(&mut rest),
+        "identity" => identity_cmd(&mut rest),
         "check" => check(&mut rest),
         "show" => show(&mut rest),
         "timeline" => timeline_cmd(&mut rest),
@@ -1102,6 +1114,7 @@ fn print_result(res: &CompareResult, o: &Output, system: bool) -> Result<(), Fai
     if o.verbose {
         say("");
         for c in shown.iter().take(5000) {
+            let c = &*crate::identity::shared(c);
             say(&format!(
                 "{}{:<9}{:<24}{}{}",
                 if c.sensitive { "! " } else { "  " },
@@ -1266,6 +1279,7 @@ fn check(a: &mut Args) -> Result<(), Fail> {
     say(&format!("Total: {} items, checked in {:.1} s", text::num(shown.len() as u64), res.elapsed_ms as f64 / 1000.0));
 
     let print = |c: &Change| {
+        let c = &*crate::identity::shared(c);
         say(&format!("{}{:<24}{}", if c.sensitive { "! " } else { "  " }, text::cut(rules::label(&c.category), 23), c.path));
         if c.sensitive {
             say(&format!("      {}", c.reason));
@@ -1332,7 +1346,82 @@ fn check(a: &mut Args) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Shows what a snapshot holds: a summary, the contents of a folder or key, or what a search finds.
+/// The identifiers present now or in a saved inventory.
+fn identity_cmd(a: &mut Args) -> Result<(), Fail> {
+    use crate::identity::{self, Inventory};
+    let before = a.value("--before")?;
+    let save = a.value("--save")?;
+    let json = a.value("--json")?;
+    let csv = a.value("--csv")?;
+    let summary = a.flag("--summary");
+    let reveal = a.flag("--show-values");
+    let export = a.flag("--export-values");
+    let changed = a.flag("--changes");
+    let search = a.value("--find")?.unwrap_or_default().to_lowercase();
+    a.no_unknown_options()?;
+    if a.0.len() > 1 {
+        return Err(Fail::Usage("identity accepts one inventory and an optional --before file.".into()));
+    }
+    if changed && before.is_none() {
+        return Err(Fail::Usage("--changes needs --before.".into()));
+    }
+    if export && json.is_none() && csv.is_none() {
+        return Err(Fail::Usage("--export-values needs --json or --csv.".into()));
+    }
+    let dir = settings::snapshot_dir();
+    let file = match a.0.first() {
+        Some(v) if !v.eq_ignore_ascii_case("now") => resolve_snapshot(v, &dir)?,
+        _ => String::new(),
+    };
+    let before = before.map(|v| resolve_snapshot(&v, &dir)).transpose()?;
+    let p = Arc::new(ScanProgress::new());
+    let load = |path: &str| with_progress(&p, true, || Inventory::load(path, &p)).map_err(Fail::Error);
+    let earlier = before.as_deref().map(load).transpose()?;
+    let now = load(&file)?;
+    if let Some(path) = save {
+        now.save(&path).map_err(|e| Fail::Error(format!("Cannot save the private inventory: {e}")))?;
+        say("Private baseline saved with the full identifiers. Keep this file private.");
+    }
+    if now.partial || earlier.as_ref().is_some_and(|s| s.partial) {
+        say("Partial inventory from a snapshot without an identity scan. Missing coverage is marked as not recorded.");
+    }
+    let rows = identity::rows(earlier.as_ref(), &now);
+    let shown: Vec<_> = rows.iter().filter(|r| (!changed || r.state.changed()) && r.matches(&search, reveal)).collect();
+    let coverage = identity::Coverage::from_items(&now.items);
+    say(&format!("Inventory: {}", coverage.summary()));
+    for (reason, count) in &coverage.problems {
+        say(&format!("  {reason}: {count}"));
+    }
+    if !summary && !reveal {
+        say("Identifiers, paths and account names are hidden. Use --show-values to reveal them locally.");
+    }
+    let lines = if summary { &[][..] } else { shown.as_slice() };
+    for r in lines {
+        let key = if reveal { r.item().key.clone() } else { format!("{} > {}", r.get("Scope"), r.get("Identifier")) };
+        let mut line = format!("{:<14} {}", r.state.label(), key);
+        if !r.get("Evidence").is_empty() {
+            line.push_str(&format!(" [{}]", r.get("Evidence")));
+        }
+        if reveal {
+            if earlier.is_some() {
+                line.push_str(&format!("  {} → {}", r.visible(true, true), r.visible(false, true)));
+            } else {
+                line.push_str(&format!("  {}", r.visible(false, true)));
+            }
+            line.push_str(&format!("\n               {}", r.get("Source")));
+        }
+        say(&line);
+    }
+    say(&format!("{} rows, {} changes.", shown.len(), shown.iter().filter(|r| r.state.changed()).count()));
+    for (path, is_json) in [(json, true), (csv, false)] {
+        if let Some(path) = path {
+            report::write_identity(shown.iter().copied(), &path, is_json, export).map_err(|e| Fail::Error(e.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+/// History of a file, key, value or system item.
 fn history_cmd(a: &mut Args) -> Result<(), Fail> {
     use crate::history::{self, Seen, Target};
     let value = a.value("--value")?;
@@ -1893,7 +1982,7 @@ fn monitor(a: &mut Args) -> Result<(), Fail> {
     let first_status = m.status();
     say(&first_status);
     if reads && m.reads().is_none() {
-        say("Files read: not followed (only administrators can see them).");
+        say("File and ID reads require administrator rights.");
     }
     if !programs.is_empty() {
         say(&format!("Program filter: {}", programs.text()));
@@ -1930,7 +2019,7 @@ fn monitor(a: &mut Args) -> Result<(), Fail> {
                     }
                 }
                 if let Some(f) = log_file.as_mut() {
-                    let c = &ev.change;
+                    let c = &*crate::identity::shared(&ev.change);
                     let line = format!(
                         "{},{},{},{},{},{},{},{},{}\r\n",
                         win::format_filetime(ev.time),
@@ -2014,7 +2103,7 @@ fn print_reads(list: &[crate::reads::Read], programs: &ProgramFilter) {
 }
 
 fn print_event(ev: &LiveEvent, include_noise: bool, shown: &mut u64, hidden: &mut u64) {
-    let c = &ev.change;
+    let c = &*crate::identity::shared(&ev.change);
     if c.noise && !include_noise {
         *hidden += 1;
         return;

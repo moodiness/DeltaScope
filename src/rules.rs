@@ -26,6 +26,8 @@ pub const CATEGORIES: &[(&str, &str)] = &[
     ("kernel", "Loaded kernel drivers"),
     ("filters", "File system filters"),
     ("hidden", "Files hidden from Windows"),
+    ("identity", "System Identity"),
+    ("appids", "Application Identifiers"),
     ("devices", "Devices"),
     ("startup", "Autostart entries"),
     ("tasks", "Scheduled tasks"),
@@ -59,6 +61,7 @@ pub const CATEGORIES: &[(&str, &str)] = &[
     // Seen only by the live monitor, as administrator (its event trace)
     ("threads", "Threads started in another program"),
     ("reads", "Sensitive files read"),
+    ("idaccess", "Identifier access"),
     ("scripts", "Scripts run"),
 ];
 

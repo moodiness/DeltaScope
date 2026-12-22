@@ -1,4 +1,4 @@
-//! The files read while watching, in the live tab, when "Files read" is on: per program and file,
+//! The files read while watching, in the live tab, when "File and ID reads" is on: per program and file,
 //! how many bytes, how many reads, first and last time. The programs of the program filter, and
 //! the sensitive files read by any program; a sensitive file read by a program it does not belong
 //! to is marked, and is in the changes too.
@@ -82,7 +82,7 @@ pub fn show(ui: &mut egui::Ui, p: &mut ReadPane, running: bool, programs: &str) 
         let t = if p.asked {
             "Only administrators can see the files programs read: run DeltaScope as administrator."
         } else {
-            "Turn on \"Files read\" before you start watching to see the files the programs of the program filter read, and the sensitive files (saved passwords, keys, registry hives…) any program reads."
+            "Turn on \"File and ID reads\" before you start watching to see the files the programs of the program filter read, and the sensitive files (saved passwords, keys, registry hives…) any program reads."
         };
         ui.label(RichText::new(t).weak());
         return;

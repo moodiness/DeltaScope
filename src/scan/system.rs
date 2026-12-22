@@ -138,6 +138,8 @@ pub fn scan_categories(categories: &[&str], progress: &ScanProgress) -> Vec<SysI
             "services" => services,
             "drivers" => drivers,
             "kernel" => kernel_modules,
+            "identity" => |col| super::identity::system_ids(col.progress).into_iter().for_each(|it| col.push(it)),
+            "appids" => |col| super::identity::application_ids(col.progress).into_iter().for_each(|it| col.push(it)),
             "devices" => |col| super::devices::devices().into_iter().for_each(|it| col.push(it)),
             "hidden" => |col| super::hidden::hidden_files().into_iter().for_each(|it| col.push(it)),
             "startup" => startup,
@@ -177,7 +179,9 @@ pub fn scan_categories(categories: &[&str], progress: &ScanProgress) -> Vec<SysI
         }
         progress.set_phase(&format!("{}…", label));
         // A failing category keeps what it collected so far.
-        let _ = catch_unwind(AssertUnwindSafe(|| scan(&mut col)));
+        if catch_unwind(AssertUnwindSafe(|| scan(&mut col))).is_err() && crate::identity::category(id) {
+            col.push(super::identity::scan_failure(id));
+        }
     }
     col.finish()
 }
@@ -978,7 +982,7 @@ unsafe fn multi_sz_ptr(mut p: *const u16) -> Vec<String> {
     out
 }
 
-fn guid_text(g: &GUID) -> String {
+pub(super) fn guid_text(g: &GUID) -> String {
     format!(
         "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
         g.data1, g.data2, g.data3, g.data4[0], g.data4[1], g.data4[2], g.data4[3], g.data4[4], g.data4[5], g.data4[6], g.data4[7]
@@ -2680,7 +2684,7 @@ pub(super) fn wmi_rows(namespace: &str, queries: &[&str], props: &[&str]) -> Opt
 }
 
 /// Like wmi_str, arrays of numbers included ("1 | 2").
-unsafe fn wmi_text(o: &IWbemClassObject, name: &str) -> Option<String> {
+pub(super) unsafe fn wmi_text(o: &IWbemClassObject, name: &str) -> Option<String> {
     let v = wmi_get(o, name)?;
     // Not an array of strings (VT_BSTR)
     if variant_type(&v) & VT_ARRAY != 0 && variant_type(&v) & 0xFFF != 8 {

@@ -18,7 +18,7 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
 use windows_sys::Win32::System::Registry::{RegCloseKey, RegQueryValueExW, KEY_READ};
 use windows_sys::Win32::Devices::Properties::{
     DEVPKEY_Device_BusReportedDeviceDesc, DEVPKEY_Device_Class, DEVPKEY_Device_ContainerId, DEVPKEY_Device_DeviceDesc,
-    DEVPKEY_Device_FirstInstallDate, DEVPKEY_Device_FriendlyName, DEVPKEY_Device_IsPresent, DEVPKEY_Device_LastArrivalDate,
+    DEVPKEY_Device_FirstInstallDate, DEVPKEY_Device_FriendlyName, DEVPKEY_Device_HardwareIds, DEVPKEY_Device_CompatibleIds, DEVPKEY_Device_IsPresent, DEVPKEY_Device_LastArrivalDate,
     DEVPKEY_Device_LastRemovalDate, DEVPKEY_Device_Manufacturer, DEVPKEY_Device_Service,
 };
 use windows_sys::Win32::Foundation::{DEVPROPKEY, INVALID_HANDLE_VALUE};
@@ -38,6 +38,31 @@ pub const LAST_CONNECTED: &str = "Last connected";
 pub const LAST_REMOVED: &str = "Last removed";
 pub const CONNECTED: &str = "Connected now";
 
+/// The identifying properties of one Plug and Play device node.
+pub(super) struct Identifiers {
+    pub name: String,
+    pub instance: String,
+    pub container: String,
+    pub usb_serial: String,
+    pub hardware: String,
+    pub compatible: String,
+    pub properties: Vec<IdProperty>,
+}
+
+/// Internal devices share the PC's own container. Include those here as well.
+pub(super) fn identifiers() -> Option<Vec<Identifiers>> {
+    let parts = unsafe { read_parts(true) }?;
+    Some(parts.into_iter().filter(|p| !p.instance.is_empty()).map(|p| Identifiers {
+        usb_serial: serial(&p.instance).unwrap_or_default(),
+        name: if p.reported.is_empty() { p.name } else { p.reported },
+        instance: p.instance,
+        container: p.container,
+        hardware: p.hardware,
+        compatible: p.compatible,
+        properties: p.properties,
+    }).collect())
+}
+
 /// One part of a device (a device node).
 #[derive(Clone, Debug, Default)]
 struct Part {
@@ -50,6 +75,9 @@ struct Part {
     reported: String,
     manufacturer: String,
     service: String,
+    hardware: String,
+    compatible: String,
+    properties: Vec<IdProperty>,
     first: u64,
     arrived: u64,
     removed: u64,
@@ -58,7 +86,7 @@ struct Part {
 
 /// Every device connected now or before, keyed "name {container}".
 pub fn devices() -> Vec<SysItem> {
-    match unsafe { read_parts() } {
+    match unsafe { read_parts(false) } {
         Some(parts) => items(parts),
         None => {
             let mut it = SysItem::new("devices", UNREADABLE);
@@ -76,7 +104,7 @@ impl Drop for DevInfo {
     }
 }
 
-unsafe fn read_parts() -> Option<Vec<Part>> {
+unsafe fn read_parts(all: bool) -> Option<Vec<Part>> {
     // Every class, present or not
     let set = SetupDiGetClassDevsW(null(), null(), null_mut(), DIGCF_ALLCLASSES);
     if set == INVALID_HANDLE_VALUE as HDEVINFO {
@@ -92,10 +120,34 @@ unsafe fn read_parts() -> Option<Vec<Part>> {
         }
         let prop = |key: &DEVPROPKEY| property(set.0, &data, key);
         let container = prop(&DEVPKEY_Device_ContainerId).map(|v| guid(&v)).unwrap_or_default();
-        if container.is_empty() || container == LOCAL_MACHINE {
+        if !all && (container.is_empty() || container == LOCAL_MACHINE) {
             continue;
         }
         let text = |key: &DEVPROPKEY| prop(key).map(|v| string(&v)).unwrap_or_default();
+        if all {
+            // Avoid asking every device for its timeline a second time.
+            let instance = instance_id(set.0, &data);
+            let mut properties = identifying_properties(&prop);
+            if instance.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("DISPLAY\\")) {
+                if let Some(edid) = monitor_edid(set.0, &data) {
+                    if let Some(number) = edid_serial(&edid) {
+                        properties.push(IdProperty { label: "EDID numeric serial", source: "EDID bytes 12–15", value: number.to_string(),
+                            purpose: "Numeric display serial. A monitor can also supply a separate text serial." });
+                    }
+                }
+            }
+            parts.push(Part {
+                instance,
+                properties,
+                container,
+                name: Some(text(&DEVPKEY_Device_FriendlyName)).filter(|n| !n.is_empty()).unwrap_or_else(|| text(&DEVPKEY_Device_DeviceDesc)),
+                reported: text(&DEVPKEY_Device_BusReportedDeviceDesc),
+                hardware: prop(&DEVPKEY_Device_HardwareIds).map(|v| crate::win::utf16_multi(&v).join(" | ")).unwrap_or_default(),
+                compatible: prop(&DEVPKEY_Device_CompatibleIds).map(|v| crate::win::utf16_multi(&v).join(" | ")).unwrap_or_default(),
+                ..Default::default()
+            });
+            continue;
+        }
         let time = |key: &DEVPROPKEY| prop(key).map(|v| filetime(&v)).unwrap_or(0);
         let name = Some(text(&DEVPKEY_Device_FriendlyName)).filter(|n| !n.is_empty()).unwrap_or_else(|| text(&DEVPKEY_Device_DeviceDesc));
         let class = text(&DEVPKEY_Device_Class);
@@ -113,6 +165,9 @@ unsafe fn read_parts() -> Option<Vec<Part>> {
             reported,
             manufacturer: text(&DEVPKEY_Device_Manufacturer),
             service: text(&DEVPKEY_Device_Service),
+            hardware: String::new(),
+            compatible: String::new(),
+            properties: Vec::new(),
             first: time(&DEVPKEY_Device_FirstInstallDate),
             arrived: time(&DEVPKEY_Device_LastArrivalDate),
             removed: time(&DEVPKEY_Device_LastRemovalDate),
@@ -135,6 +190,10 @@ unsafe fn property(set: HDEVINFO, data: &SP_DEVINFO_DATA, key: &DEVPROPKEY) -> O
 /// The model name a monitor gives in its EDID, which Windows keeps in the registry key of the
 /// device.
 unsafe fn monitor_name(set: HDEVINFO, data: &SP_DEVINFO_DATA) -> Option<String> {
+    edid_name(&monitor_edid(set, data)?)
+}
+
+unsafe fn monitor_edid(set: HDEVINFO, data: &SP_DEVINFO_DATA) -> Option<Vec<u8>> {
     let key = SetupDiOpenDevRegKey(set, data, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
     if key == INVALID_HANDLE_VALUE || key.is_null() {
         return None;
@@ -148,7 +207,50 @@ unsafe fn monitor_name(set: HDEVINFO, data: &SP_DEVINFO_DATA) -> Option<String> 
         return None;
     }
     buf.truncate(size as usize);
-    edid_name(&buf)
+    Some(buf)
+}
+
+fn edid_serial(edid: &[u8]) -> Option<u32> {
+    let base = edid.get(..128)?;
+    if !base.starts_with(&[0,255,255,255,255,255,255,0]) || base.iter().fold(0u8, |a,b| a.wrapping_add(*b)) != 0 {
+        return None;
+    }
+    let serial = u32::from_le_bytes(base[12..16].try_into().ok()?);
+    (!matches!(serial, 0 | u32::MAX)).then_some(serial)
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct IdProperty {
+    pub label: &'static str,
+    pub source: &'static str,
+    pub value: String,
+    pub purpose: &'static str,
+}
+
+fn identifying_properties(read: &impl Fn(&DEVPROPKEY) -> Option<Vec<u8>>) -> Vec<IdProperty> {
+    use windows_sys::Win32::Devices::Properties::*;
+    let mut ids = Vec::new();
+    let mut add = |key: &DEVPROPKEY, source, label, purpose, decode: fn(&[u8]) -> String| {
+        if let Some(raw) = read(key) {
+            let value = decode(&raw);
+            if !value.is_empty() && value != "{00000000-0000-0000-0000-000000000000}" {
+                ids.push(IdProperty {label, source, value, purpose});
+            }
+        }
+    };
+    add(&DEVPKEY_Device_ClassGuid, "DEVPKEY_Device_ClassGuid", "Device class GUID",
+        "Setup class shared by devices that install in the same way.", guid);
+    add(&DEVPKEY_Device_BusTypeGuid, "DEVPKEY_Device_BusTypeGuid", "Bus type GUID",
+        "Identifies a bus type, not an individual device.", guid);
+    add(&DEVPKEY_Device_Parent, "DEVPKEY_Device_Parent", "Parent instance ID",
+        "Instance of the parent device in the Windows device tree.", string);
+    add(&DEVPKEY_Device_LocationPaths, "DEVPKEY_Device_LocationPaths", "Device location paths",
+        "Positions on the hardware bus. Connecting to another port can change this list.", |v| crate::win::utf16_multi(v).join(" | "));
+    add(&DEVPKEY_Device_MatchingDeviceId, "DEVPKEY_Device_MatchingDeviceId", "Driver match ID",
+        "Hardware or compatible ID Windows used to select the installed driver.", string);
+    add(&DEVPKEY_Device_Driver, "DEVPKEY_Device_Driver", "Device driver key",
+        "Registry key associated with this device's driver in this installation.", string);
+    ids
 }
 
 /// The monitor name descriptor (tag 0xFC) of an EDID base block.
@@ -182,7 +284,7 @@ fn filetime(v: &[u8]) -> u64 {
     v.get(..8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap_or_default()))
 }
 
-fn guid(v: &[u8]) -> String {
+pub(super) fn guid(v: &[u8]) -> String {
     let Some(b) = v.get(..16) else { return String::new() };
     format!(
         "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
@@ -336,6 +438,17 @@ pub fn reason(it: &SysItem) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn edid_serial_requires_a_valid_base_block() {
+        let mut block = [0u8; 128];
+        block[..8].copy_from_slice(&[0, 255, 255, 255, 255, 255, 255, 0]);
+        block[12..16].copy_from_slice(&42u32.to_le_bytes());
+        assert_eq!(edid_serial(&block[..15]), None);
+        assert_eq!(edid_serial(&block), None);
+        block[127] = 0u8.wrapping_sub(block.iter().fold(0u8, |a, b| a.wrapping_add(*b)));
+        assert_eq!(edid_serial(&block), Some(42));
+    }
+
     use super::*;
 
     fn part(instance: &str, class: &str, name: &str) -> Part {

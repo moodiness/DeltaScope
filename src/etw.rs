@@ -101,6 +101,8 @@ const FILE_READ_KEYWORDS: u64 = 0x100;
 /// name of each key object: the other events often name a key only by its object, or relative to
 /// the key it was opened from, and leave the base name empty.
 const REGISTRY_KEYWORDS: u64 = 0x4 | 0x100 | 0x200 | 0x1000 | 0x2000 | 0x4000;
+/// QueryValueKey. This is a high-volume event, only requested with the reads option.
+const REGISTRY_READ: u64 = 0x400;
 /// Names of registry key objects remembered, per generation (two generations are kept).
 const MAX_KEY_NAMES: usize = 100_000;
 /// Value names written through keys opened before the trace started, remembered at most.
@@ -158,6 +160,8 @@ pub struct TraceOptions {
     pub keep_all: bool,
     /// Name the programs that write files and registry values.
     pub changes: bool,
+    /// Registry identifiers queried by programs, with Registry and Reads enabled.
+    pub identifier_reads: bool,
     /// Follow the network activity of each program (see netwatch.rs).
     pub network: bool,
     /// The processes started (live monitor).
@@ -185,6 +189,8 @@ pub enum Notice {
     Thread { creator: u32, creator_image: Arc<str>, target: u32, target_image: Arc<str>, thread: u32, start: u64, time: u64 },
     /// A sensitive file read by a program it does not belong to, the first time.
     Read { pid: u32, program: Arc<str>, path: Arc<str>, kind: crate::reads::Kind, time: u64 },
+    /// One observed query, never the contents of the value.
+    Identifier { pid: u32, program: Arc<str>, label: &'static str, time: u64 },
     /// A new script that deserves a look.
     Script(crate::scripts::Script),
 }
@@ -651,6 +657,7 @@ impl Tracer {
             user_sid,
             schemas: RefCell::new(HashMap::new()),
             key_names: RefCell::new(KeyNames::default()),
+            identifier_reads: RefCell::new(HashMap::new()),
             dump: Dump::open(),
             own_pid: std::process::id(),
             net,
@@ -691,7 +698,8 @@ impl Tracer {
             providers.push((FILE_PROVIDER, file, TRACE_LEVEL_INFORMATION));
         }
         if o.changes {
-            providers.push((REGISTRY_PROVIDER, REGISTRY_KEYWORDS, TRACE_LEVEL_INFORMATION));
+            let keywords = REGISTRY_KEYWORDS | if o.identifier_reads { REGISTRY_READ } else { 0 };
+            providers.push((REGISTRY_PROVIDER, keywords, TRACE_LEVEL_INFORMATION));
         }
         if o.network {
             providers.extend([(NETWORK_PROVIDER, NETWORK_KEYWORDS, TRACE_LEVEL_INFORMATION), (DNS_PROVIDER, DNS_KEYWORDS, TRACE_LEVEL_INFORMATION)]);
@@ -1210,6 +1218,8 @@ struct Consumer {
     /// Decoding schemas by (provider, event id, version).
     schemas: RefCell<HashMap<SchemaId, Option<Arc<Schema>>>>,
     key_names: RefCell<KeyNames>,
+    /// Rate limit repeated successful queries by process and label.
+    identifier_reads: RefCell<HashMap<(u32, &'static str), u64>>,
     dump: Option<RefCell<Dump>>,
     own_pid: u32,
     net: Option<Arc<NetWatch>>,
@@ -1323,13 +1333,13 @@ impl Consumer {
             return;
         };
         let id = h.EventDescriptor.Id;
-        let wanted = (matches!((provider, id), (1, 10 | 11 | 15 | 16 | 26 | 27 | 30) | (2, 1 | 2 | 3 | 5 | 6 | 15) | (3, 1 | 2 | 3 | 5))
+        let wanted = (matches!((provider, id), (1, 10 | 11 | 15 | 16 | 26 | 27 | 30) | (2, 1 | 2 | 3 | 5 | 6 | 7 | 15) | (3, 1 | 2 | 3 | 5))
             || (provider == 4 && NETWORK_EVENTS.contains(&id))
             || (provider == 5 && DNS_EVENTS.contains(&id))
             || (provider == 6 && POWERSHELL_EVENTS.contains(&id))
             || (provider == 7 && AMSI_EVENTS.contains(&id)))
             // DeltaScope opens every key when it takes a snapshot of the registry
-            && !(provider == 2 && id == 2 && h.ProcessId == self.own_pid)
+            && !(provider == 2 && matches!(id, 2 | 7) && h.ProcessId == self.own_pid)
             // Reads: not DeltaScope's own (its checks and copies), nor those of System (the cache)
             && !(provider == 1 && id == 15 && (h.ProcessId == self.own_pid || h.ProcessId <= SYSTEM_PID))
             // The threads a process starts in itself, by far the most: its first field is the
@@ -1709,8 +1719,12 @@ impl Consumer {
     }
 
     fn on_registry(&self, id: u16, f: &Fields, pid: u32, time: u64) {
+        if id == 7 && (f.num("Status") != Some(0) || pid <= SYSTEM_PID) {
+            return;
+        }
         let e = RegEvent::read(id, f);
         let name = self.registry_event(&e, pid, time);
+        if id == 7 { return; }
         if let Some(d) = &self.dump {
             let image = self.image(&self.shared.lock(), pid);
             d.borrow_mut().write(&e, pid, &image, time, name.as_deref());
@@ -1765,6 +1779,23 @@ impl Consumer {
                 }
             }
         };
+        if e.id == 7 {
+            // Queries must never reach writer attribution, including the fallback
+            // for a key opened before this trace began.
+            if pid != self.own_pid && self.notices.is_some() {
+                if let Some(label) = reg_path(&name, &self.user_sid)
+                    .and_then(|path| crate::scan::identity::registry_label(&path, &e.value_name))
+                {
+                    let mut seen = self.identifier_reads.borrow_mut();
+                    if seen.len() >= 20_000 { seen.clear(); }
+                    if seen.get(&(pid, label)).is_none_or(|t| time.saturating_sub(*t) >= 60 * 10_000_000) {
+                        seen.insert((pid, label), time);
+                        self.notice(Notice::Identifier {pid, program: self.cached_image(pid), label, time});
+                    }
+                }
+            }
+            return Some(name);
+        }
         let value = matches!(e.id, 5 | 6).then_some(e.value_name.as_str());
         if let Some(key) = reg_path(&name, &self.user_sid) {
             let id = key_id(&key, value);
@@ -2153,7 +2184,7 @@ mod tests {
     #[test]
     fn schemas_have_the_fields_we_read() {
         let file = manifest(&FILE_PROVIDER, &[10, 11, 15, 16, 26, 27, 30]);
-        let reg = manifest(&REGISTRY_PROVIDER, &[1, 2, 3, 5, 6, 15]);
+        let reg = manifest(&REGISTRY_PROVIDER, &[1, 2, 3, 5, 6, 7, 15]);
         let proc = manifest(&PROCESS_PROVIDER, &[1, 2, 3, 5]);
         for (name, list) in [("file", &file), ("registry", &reg), ("process", &proc)] {
             for e in list.iter() {
@@ -2172,6 +2203,7 @@ mod tests {
         has(&reg, 3, &["Status", "KeyObject", "KeyName"]);
         has(&reg, 5, &["Status", "KeyObject", "KeyName", "ValueName"]);
         has(&reg, 6, &["Status", "KeyObject", "KeyName", "ValueName"]);
+        has(&reg, 7, &["Status", "KeyObject", "KeyName", "ValueName"]);
         has(&reg, 15, &["Status", "KeyObject", "KeyName"]);
         // The keywords the session enables cover every event the consumer reads
         for (list, ids, keywords) in [
@@ -2179,6 +2211,7 @@ mod tests {
             (&file, &[10, 11][..], FILE_NAME_KEYWORDS),
             (&file, &[15][..], FILE_READ_KEYWORDS),
             (&reg, &[1, 2, 3, 5, 6, 15][..], REGISTRY_KEYWORDS),
+            (&reg, &[7][..], REGISTRY_READ),
             (&proc, &[1, 2][..], PROCESS_KEYWORDS),
             (&proc, &[3][..], THREAD_KEYWORDS),
             (&proc, &[5][..], IMAGE_KEYWORDS),
@@ -2235,6 +2268,7 @@ mod tests {
             user_sid: "S-1-5-21-1-2-3-1001".into(),
             schemas: RefCell::new(HashMap::new()),
             key_names: RefCell::new(KeyNames::default()),
+            identifier_reads: RefCell::new(HashMap::new()),
             dump: None,
             own_pid: 0,
             net: Some(NetWatch::new(crate::netwatch::Source::Trace)),
@@ -2251,6 +2285,26 @@ mod tests {
             parts: RefCell::new(Parts::default()),
             notices: None,
         }
+    }
+
+    #[test]
+    fn identifier_queries_are_not_writes() {
+        let mut c = test_consumer();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        c.notices = Some(tx);
+        let mut e = RegEvent { id: 7, key_name: r"\REGISTRY\MACHINE\SOFTWARE\Microsoft\Cryptography".into(),
+            value_name: "MACHINEGUID".into(), ..Default::default() };
+        c.registry_event(&e, 22, 1);
+        c.registry_event(&e, 22, 2);
+        e.status = 5;
+        c.registry_event(&e, 31, 3);
+        e.status = 0;
+        e.key_name.clear();
+        c.registry_event(&e, 32, 4);
+        assert!(matches!(rx.try_recv(), Ok(Notice::Identifier { pid:22, label:"Machine GUID",.. })));
+        assert!(rx.is_empty());
+        let st = c.shared.lock();
+        assert!(st.keys.is_empty() && st.unnamed.is_empty());
     }
 
     fn fields_schema(fields: &[(&str, u16)]) -> Schema {
@@ -2372,6 +2426,7 @@ mod tests {
                 Notice::Dll { pid, path, reason, .. } => format!("dll {} {} {}", pid, path, reason == crate::loads::SIDE_LOADING_REASON),
                 Notice::Thread { creator, target, start, .. } => format!("thread {} {} {:#x}", creator, target, start),
                 Notice::Read { pid, path, .. } => format!("read {} {}", pid, path),
+                Notice::Identifier { pid, label, .. } => format!("identifier {} {}", pid, label),
                 Notice::Script(s) => format!("script {} {}", s.pid, s.text.as_deref().unwrap_or("")),
             })
             .collect();

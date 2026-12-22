@@ -227,6 +227,13 @@ pub fn run_without_log(path_a: &str, path_b: &str, p: &ScanProgress, check_signa
         p.set_phase("Comparing system items…");
         let mut sa = ra.system().map_err(|e| e.to_string())?;
         let mut sb = rb.system().map_err(|e| e.to_string())?;
+        // Detect the inventory by its mandatory row. Development builds may have
+        // the same version as an older release without either identity category.
+        if crate::identity::recorded(&sa) != crate::identity::recorded(&sb) {
+            sa.retain(|i| !crate::identity::category(&i.category));
+            sb.retain(|i| !crate::identity::category(&i.category));
+            res.warnings.push("Only one snapshot recorded an identity inventory. Use Identity to compare the values available in both.".into());
+        }
         // Every Windows PC has local accounts: none at all means an older version of DeltaScope
         // took the snapshot, without reading them.
         let has_accounts = |v: &[SysItem]| v.iter().any(|i| i.category == "accounts");
@@ -1398,6 +1405,8 @@ fn sys_id(it: &SysItem) -> String {
 
 /// Compares two lists of system items, matched by category and key.
 pub fn diff_system(sa: &[SysItem], sb: &[SysItem]) -> Vec<Change> {
+    let gaps_a = crate::identity::Gaps::new(sa);
+    let gaps_b = crate::identity::Gaps::new(sb);
     let mut da: HashMap<String, &SysItem> = HashMap::with_capacity(sa.len());
     for it in sa {
         da.insert(sys_id(it), it);
@@ -1411,11 +1420,12 @@ pub fn diff_system(sa: &[SysItem], sb: &[SysItem]) -> Vec<Change> {
                     out.push(ch);
                 }
             }
+            None if crate::identity::unavailable(b) || gaps_a.missing(b) || gaps_a.unrecorded(b) => {}
             None => out.push(sys_change(b, ChangeKind::Added)),
         }
     }
     for a in sa {
-        if da.contains_key(&sys_id(a)) {
+        if da.contains_key(&sys_id(a)) && !crate::identity::unavailable(a) && !gaps_b.missing(a) && !gaps_b.unrecorded(a) {
             out.push(sys_change(a, ChangeKind::Deleted));
         }
     }
@@ -1621,6 +1631,9 @@ fn drop_admin_only_dlls(admin: &mut Vec<SysItem>, other: &[SysItem]) -> usize {
 /// a standard user cannot see follows the processes that load it at the time: it only serves to
 /// leave DLLs out when one of two snapshots was taken without administrator rights.
 pub fn compared_prop(category: &str, name: &str) -> bool {
+    if crate::identity::category(category) {
+        return name == "Value";
+    }
     !(category == "modules" && name == VISIBLE_UNELEVATED)
 }
 
@@ -1783,6 +1796,7 @@ pub fn sys_change(it: &SysItem, kind: ChangeKind) -> Change {
     }
     // The most telling properties first (the others come in name order, without the volatile ones)
     let first: &[&str] = match it.category.as_str() {
+        "identity" | "appids" => &["Value", "Evidence", "Source"],
         "protection" => &["State"],
         "network" => &["Use a proxy server", "Proxy server", "Setup script", "Static DNS servers", "DNS servers", "Folder"],
         "updates" => &["Description", "Installed on", "State"],

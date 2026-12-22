@@ -340,6 +340,12 @@ fn account_domain_sid() -> Option<Vec<u8>> {
     }
 }
 
+/// The local account domain, even when the process token belongs to a domain user.
+pub(super) fn machine_sid() -> Option<String> {
+    let mut sid = account_domain_sid()?;
+    super::accounts::sid_string(sid.as_mut_ptr().cast())
+}
+
 type SamConnectFn = unsafe extern "system" fn(*const c_void, *mut *mut c_void, u32, *const ObjectAttributes) -> i32;
 type SamOpenDomainFn = unsafe extern "system" fn(*mut c_void, u32, *const c_void, *mut *mut c_void) -> i32;
 type SamQueryInformationDomainFn = unsafe extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> i32;

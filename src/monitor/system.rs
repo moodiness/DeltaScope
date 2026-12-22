@@ -1,7 +1,7 @@
 //! System items: polled, since most of them have no change notification.
 //!
 //! Processes, services, drivers, kernel drivers and ports are scanned every 2 seconds, the other
-//! categories every 15 seconds, each category on its own. A category whose scan is slow is scanned
+//! categories every 15 seconds (identifiers every two minutes). A category whose scan is slow is scanned
 //! less often, so that scanning it takes at most 1/20 of the time. The first scan of each category
 //! is its baseline: it reports nothing.
 
@@ -22,7 +22,7 @@ use crate::win;
 /// Watched otherwise (files and registry; threads, reads and scripts come from the event trace),
 /// or too slow to read again and again (the files hidden from Windows read the whole master file
 /// table; the network use by program copies and opens a database).
-const NOT_WATCHED: &[&str] = &["files", "registry", "hidden", "srum", "threads", "reads", "scripts"];
+const NOT_WATCHED: &[&str] = &["files", "registry", "hidden", "srum", "threads", "reads", "scripts", "idaccess"];
 /// Scanned every FAST_INTERVAL; the other categories every SLOW_INTERVAL.
 const FAST: &[&str] = &["processes", "services", "drivers", "kernel", "ports"];
 const FAST_INTERVAL: Duration = Duration::from_secs(2);
@@ -73,7 +73,8 @@ pub(crate) fn start(
             .into_iter()
             .map(|id| Category {
                 id,
-                base,
+                // Registry notifications cover writes between these more expensive inventories.
+                base: if crate::identity::category(id) { Duration::from_secs(120) } else { base },
                 interval: base,
                 next: now,
                 cost: None,

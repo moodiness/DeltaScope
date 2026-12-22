@@ -409,7 +409,7 @@ fn snapshot_due() -> bool {
 /// One row of the log (read back by watchlog.rs, which names the programs of comparisons).
 pub(crate) fn csv_line(ev: &LiveEvent) -> String {
     let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
-    let c = &ev.change;
+    let c = &*crate::identity::shared(&ev.change);
     let kind = match ev.kind {
         LiveKind::Added => "Added",
         LiveKind::Modified => "Modified",
@@ -423,7 +423,7 @@ pub(crate) fn csv_line(ev: &LiveEvent) -> String {
         q(&win::format_filetime(ev.time)),
         q(kind),
         q(rules::label(&c.category)),
-        q(&c.path),
+        q(crate::identity::log_path(&ev.change).as_deref().unwrap_or(&c.path)),
         q(&c.summary),
         q(if c.noise { "yes" } else { "" }),
         q(if c.sensitive { "yes" } else { "" }),

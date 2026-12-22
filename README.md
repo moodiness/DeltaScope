@@ -22,6 +22,8 @@ from a terminal.
 
 ## What it does
 
+- **[Identity](#identity)** lists Windows, account, privacy, Microsoft, hardware and application
+  identifiers. Save a private baseline before reinstalling Windows and check which values survived.
 - **Snapshots** of the whole PC, compared later with another snapshot or with the current state.
   - Files: every file of every fixed drive (or the folders you choose), hidden and system files
     included, read by a parallel folder walk. As administrator the NTFS master file table is read
@@ -246,7 +248,13 @@ from a terminal.
   wrote into memory). Left out: the first thread of a new process, the threads Windows starts that
   way on its own (System, the console's Ctrl+C handlers from csrss.exe), DeltaScope's own, and the
   same two processes again.
-- **Files read** ("Files read" in the live monitor, an option off by default, `DeltaScope-cli monitor
+- **Identifier access** in the live monitor reports successful queries for recognized registry
+  values. Enable **Registry** and **File and ID reads** as administrator. Each event names the
+  program and the type of identifier. The value stays out of the event. Repeated queries from the
+  same process for the same label are shown once per minute. Unresolved keys, cached values,
+  firmware queries and other ways of reading an ID may leave no event. A query alone cannot tell
+  you whether the program used the value or sent it anywhere.
+- **Files read** ("File and ID reads" in the live monitor, an option off by default, `DeltaScope-cli monitor
   --reads`; as administrator): every file the programs named in the program filter read, and the
   sensitive files any program reads: the passwords, cookies and keys saved by Chrome, Edge, Brave,
   Opera and Firefox, password vaults (`*.kdbx`), the registry hives SAM, SECURITY and SYSTEM and
@@ -429,9 +437,110 @@ from a terminal.
   Policy settings, user rights) is listed to be done by hand. It only simulates unless run with
   `-Apply`.
 
+## Identity
+
+Open **Identity** to scan this PC. Select a row to see what the field means and what might change
+it. **Reveal this row** shows the value, its source and the device, profile or program it belongs
+to. **Show all values** also lets you search values and paths. You can copy individual values or
+open their history in saved snapshots.
+
+To check what a new installation kept, choose **Save private baseline…** and save the `.dsid`
+on another drive. After setup, open **Identity**, scan this PC and choose **Compare with baseline…**
+to select the earlier file. The two PC names can differ. **Open inventory…** also lets you use a
+saved `.dsid` or `.dsnap` in place of the current scan. A baseline contains the entire inventory,
+including hidden values and rows outside the current filter. It is unencrypted. Use a new file
+name each time.
+
+- **System Identity** covers Windows device name, Device ID (SQM MachineId on supported builds),
+  Machine GUID, Product ID, OS product content ID, Windows Update, account and group SIDs,
+  user profiles, advertising settings, the non-roaming user ID when Windows exposes it, local
+  Microsoft account and organization registrations, licensed product and application IDs, SMBIOS, disks, partitions,
+  volumes, adapters, network profiles and Plug and Play devices. Windows may reuse the same
+  container for many devices. Some values identify a model, installation, profile or service.
+  The [publisher system ID](https://learn.microsoft.com/en-us/uwp/api/windows.system.profile.systemidentification.getsystemidforpublisher)
+  is the value Windows returns to DeltaScope. A TPM or UEFI source can survive a clean install.
+  A registry-backed ID can change. Inspect the source and compare actual values.
+- **Global Device ID (GDID)** appears under **Microsoft**. Search for `GDID` and select
+  **Reveal this row** to inspect the local candidate. Microsoft documents
+  [GlobalDeviceId](https://learn.microsoft.com/en-us/windows/deployment/update/wufb-reports-schema-ucdostatus)
+  as an internal identifier in Windows Update reports. DeltaScope reads only the named `LID` value
+  under `HKCU\Software\Microsoft\IdentityCRL\ExtendedProperties` for this check. It converts
+  a 16-digit hexadecimal string starting with `0018` to `g:` followed by its decimal value.
+  This is a local inference. Different Windows profiles can yield different candidates.
+  DeltaScope does not contact Microsoft to confirm the association. An absent value appears
+  as **Not present** and an unsupported format as **Unavailable**.
+- **Microsoft** also includes the Store's primary web account ID and the tenant ID and domain
+  recorded in [Windows Autopilot diagnostics](https://learn.microsoft.com/en-us/autopilot/troubleshooting-faq).
+  Those tenant fields can be empty on an unmanaged PC.
+- **Hardware and network** include selected SMBIOS fields directly from firmware, numeric
+  monitor serials and manufacturer codes from EDID, storage adapter serials when available,
+  GPT partition type GUIDs, device classes, driver keys, parent instances, bus and location
+  paths, audio endpoints and local Bluetooth radios. Network details include interface LUIDs,
+  temporary interface indices, local IPv4 and IPv6 addresses and DHCPv6 client and association
+  IDs by adapter. Addresses can change during normal use. DeltaScope contacts no external IP
+  service and does not search for nearby Bluetooth devices.
+- **Hardware** lists the motherboard SKU separately from the system SKU. On PCs with a
+  compatible NVIDIA driver, DeltaScope reads the **NVIDIA GPU UUID** through the driver's
+  NVML library in the Windows system directory. This is the UUID shown by
+  [NVIDIA SMI](https://docs.nvidia.com/deploy/nvidia-smi/index.html) with `-L`.
+  The GPU device instance ID remains available independently.
+- **TPM** rows in **Hardware** show the SHA-256 hash of the endorsement public key and the
+  source, issuer, serial number and thumbprint of the first manufacturer certificate, falling
+  back to the first additional certificate. When Windows detects a TPM, DeltaScope runs the
+  built-in [Get-TpmEndorsementKeyInfo](https://learn.microsoft.com/en-us/powershell/module/trustedplatformmodule/get-tpmendorsementkeyinfo)
+  command in Windows PowerShell with profiles disabled. It requests only public information.
+  Windows can expose the hash without a certificate. An absent TPM gives **Not present**,
+  while a blocked query or timeout gives **Unavailable**. DeltaScope does not enable or provision a TPM.
+- **Network** shows configured IPv4 and IPv6 default gateways per adapter. **ARP cache entry**
+  shows IPv4 to MAC mappings already cached by Windows, including static broadcast and multicast
+  entries. Reveal a row for its interface index, IP address and MAC address. The scan reads up
+  to 16,384 cache entries, skipping unresolved mappings, and sends no probes. Private inventories
+  can therefore contain other devices' addresses. These entries can expire between scans.
+- **Application Identifiers** shows Windows AppContainer SIDs and named settings in Chromium
+  browsers, Firefox-family profiles, Thunderbird and Code-family editors. An AppContainer SID
+  can identify the same application on many PCs. The scan also checks selected branches under
+  `HKCU\Software` and `HKLM\Software` and common application settings files. A recognized name
+  such as `InstallId` or `DeviceGuid` with a GUID or hexadecimal value is a **candidate**. It may
+  be shared or left behind by removed software. Its presence does not establish tracking.
+- **Coverage** summarizes the full inventory irrespective of the selected filters. A field counts
+  once per group. Identical value strings count once even across different groups. A row can hold
+  a list or a setting. None of these totals measures the number of unique devices or people.
+  Expand the coverage menu to see access errors and scan limits. To inspect an affected location,
+  select **Unavailable** and reveal the row. Remote service records, private application formats
+  and fields outside the selected sources can remain unknown.
+- The registry search is limited to 150,000 keys, 32 levels, 20,000 matches and eight seconds.
+  Individual named browser and editor files have an 8 MiB limit. Additional discovery checks
+  common configuration names in the current user's Roaming, Local and LocalLow application data
+  folders and in ProgramData. It searches up to four levels on fixed drives, skipping links,
+  offline placeholders, credential folders and caches. This pass has its own limits of eight
+  seconds, 24,000 folders, 500,000 entries, 5,000 matches and 48 MiB across files up to 2 MiB each.
+- **Unchanged** and **Changed** compare the same named field and context. **Added** and **Removed**
+  mean a value was found on one side. A new disk number, adapter name or profile path can change
+  which rows match. **Not present** means an optional value was absent. **Unavailable** covers
+  access errors, incomplete sources and missing or placeholder hardware serials. **Not recorded**
+  means the earlier scan did not cover that field or an inventory is partial. When opening older snapshots,
+  DeltaScope uses only their saved header, account and registry data. It never substitutes the
+  viewing PC's current values.
+
+**Export…** writes the filtered rows as CSV or JSON. Masked exports hide values, paths and
+contexts even when the screen shows them. Private exports contain those details. Regular comparison
+reports mask identity rows and recognized individual registry values. Other sections of a general
+report, raw registry data, history, file paths and snapshot headers can still identify a person or PC.
+
 ## Command line
 
 ```
+DeltaScope-cli identity --summary
+DeltaScope-cli identity --find GDID
+DeltaScope-cli identity --find "NVIDIA GPU UUID"
+DeltaScope-cli identity --find "TPM EK"
+DeltaScope-cli identity --find "Default gateway"
+DeltaScope-cli identity --find "ARP cache"
+DeltaScope-cli identity --save E:\before.dsid
+DeltaScope-cli identity now --before E:\before.dsid --json masked.json
+DeltaScope-cli identity latest --before previous --changes --csv changed.csv
+DeltaScope-cli identity --find "Machine GUID" --show-values
+DeltaScope-cli history "Windows > Machine GUID" --category identity --all-pcs
 DeltaScope-cli snap "Before install"
 DeltaScope-cli snap "After install"
 DeltaScope-cli compare previous latest --html report.html
@@ -481,7 +590,12 @@ file, a folder or a registry key (`--value` for one of its values, `--category s
 like for a system item) and reads every saved snapshot of this PC. `network` prints each new host
 a program talks to, then, at Ctrl+C or after `--duration`, what each program sent and received
 (`--program` and `--hide-program` as for `monitor`, `--local` for the connections within the PC).
-`monitor --reads` also follows the files read (as administrator): the files the `--program`
+For `identity`, `--summary` prints coverage and any gaps without listing individual rows.
+`--show-values` reveals values in the terminal only. Add `--export-values` to
+write a private CSV or JSON. Use `--before` without `--changes` to keep unchanged IDs in the list.
+
+With registry monitoring enabled, `monitor --reads` reports queries for identifiers in the live
+event stream. It also follows the files read (as administrator): the files the `--program`
 programs read and the sensitive files any program reads; a sensitive file read by a program it
 does not belong to is printed as it happens, and at Ctrl+C or after `--duration` each program's
 files are listed, the most read first, with bytes, reads, first and last time.
@@ -592,10 +706,12 @@ the live monitor's registry watches (`registry-watch-plan.tsv`, and
 kept next to the executable when that folder is writable, otherwise in `Documents\DeltaScope`:
 "Data folder", in the ☰ menu, opens it.
 
-Before giving a snapshot to someone: besides the names of the files and registry keys, it holds
-the commands typed in PowerShell and the Run box, the files opened recently and the devices
-plugged in, with their serial numbers. A snapshot taken with "System" unticked holds none of
-them.
+Keep snapshots private. **System** records system and application identifiers in full, commands
+typed in PowerShell and the Run box, recently opened files and device serial numbers. It checks
+selected settings even when the full file or registry inventory is off. Untick **System** or pass
+`--no-system` to leave out these system items. Registry data, file paths, permissions and the
+snapshot header can still contain identifiers. The dedicated `.dsid` baseline includes only the
+identity inventory and is also private.
 
 Snapshots are in format 6 since 1.5.0: it adds the NTFS security ID of every file and folder
 (master file table only), the number of each registry key's permissions, a section with the

@@ -41,12 +41,14 @@ features = [
     "Wdk_Storage_FileSystem",
     "Wdk_System_SystemInformation",
     "Wdk_System_Threading",
+    "Win32_Devices_Bluetooth",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Properties",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_NetManagement",
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
@@ -78,6 +80,7 @@ features = [
     "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_System_Time",
+    "Win32_System_TpmBaseServices",
     "Win32_System_WindowsProgramming",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
@@ -86,6 +89,10 @@ features = [
 [dependencies.windows]
 version = "0.101"
 features = [
+    "System_Profile",
+    "System_UserProfile",
+    "Storage_Streams",
+    "Security_Cryptography",
     "Win32_Foundation",
     "Win32_NetworkManagement_WindowsFirewall",
     "Win32_Networking_BackgroundIntelligentTransferService",

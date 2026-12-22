@@ -387,7 +387,18 @@ fn look_item(r: &SnapshotReader, category: &str, key: &str) -> Result<Seen, Stri
         return not_recorded("its version of DeltaScope did not record them");
     }
     let items = r.system().map_err(|e| e.to_string())?;
+    if crate::identity::category(category) && !crate::identity::recorded(&items) {
+        return not_recorded("this snapshot has no identity inventory");
+    }
     let found = items.iter().find(|i| i.category == category && i.key.eq_ignore_ascii_case(key));
+    if found.is_some_and(crate::identity::unavailable)
+        || (found.is_none() && crate::identity::category(category) && crate::identity::Gaps::new(&items).missing_key(category, key))
+    {
+        return not_recorded("the identifier source was unavailable");
+    }
+    if found.is_some_and(|it| crate::identity::category(category) && !crate::identity::present(it)) {
+        return Ok(Seen::Absent);
+    }
     Ok(match found {
         Some(it) => Seen::Present(
             it.props
