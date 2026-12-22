@@ -117,7 +117,7 @@ fn enumerate<T>(mut call: impl FnMut(&mut *mut u8, &mut u32, &mut u32) -> u32, m
     }
 }
 
-fn sid_string(sid: PSID) -> Option<String> {
+pub(super) fn sid_string(sid: PSID) -> Option<String> {
     if sid.is_null() {
         return None;
     }

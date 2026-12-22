@@ -356,6 +356,7 @@ impl Monitor {
         let tracer = if o.programs {
             let to = etw::TraceOptions {
                 changes: true,
+                identifier_reads: o.reads && o.registry,
                 network: o.network,
                 procs: Some(traced_procs.clone()),
                 loads: Some(loads.clone()),
@@ -980,6 +981,17 @@ pub(crate) fn actors_for(t: &etw::Tracer, c: &Change, since: u64) -> Vec<etw::Ac
                 Some(v) => t.key_actors(key, Some(v), since),
                 None => t.key_tree_actors(key, since),
             }
+        }
+        "identity" | "appids" => {
+            let Some(source) = c.new_item.as_ref().or(c.old_item.as_ref()).and_then(|it| it.get("Source")) else {return Vec::new()};
+            if source.starts_with("HK") {
+                if let Some((key,value)) = source.rsplit_once('\\') {
+                    return t.key_actors(key,Some(value),since);
+                }
+            } else if let Some((file,_)) = source.split_once(" / ") {
+                if std::path::Path::new(file).is_absolute() { return t.file_actors(file,since); }
+            }
+            Vec::new()
         }
         "startup" if c.path.starts_with("HK") => match key_value(&c.path) {
             Some((key, value)) => t.key_actors(&key, Some(&value), since),

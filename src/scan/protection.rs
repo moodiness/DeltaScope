@@ -760,8 +760,9 @@ struct Adapter {
     hardware: bool,
 }
 
-fn adapter_list() -> Vec<Adapter> {
-    let flags = GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+/// Keep the linked list inside its aligned backing allocation. The identity
+/// reader also needs unicast addresses, while network protection does not.
+pub(super) fn visit_adapters(flags: u32, mut visit: impl FnMut(&IP_ADAPTER_ADDRESSES_LH)) -> bool {
     let mut buf: Vec<u64> = vec![0; 4096];
     let mut rc = ERROR_BUFFER_OVERFLOW;
     for _ in 0..4 {
@@ -778,12 +779,14 @@ fn adapter_list() -> Vec<Adapter> {
         if rc != ERROR_BUFFER_OVERFLOW {
             break;
         }
+        if size > 16 * 1024 * 1024 {
+            return false;
+        }
         buf = vec![0; size as usize / 8 + 1024];
     }
     if rc != 0 {
-        return Vec::new();
+        return rc == windows_sys::Win32::Foundation::ERROR_NO_DATA;
     }
-    let mut out = Vec::new();
     let mut p = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
     while !p.is_null() {
         unsafe {
@@ -792,23 +795,32 @@ fn adapter_list() -> Vec<Adapter> {
             if a.IfType == IF_TYPE_SOFTWARE_LOOPBACK {
                 continue;
             }
-            let mut row: MIB_IF_ROW2 = zeroed();
-            row.InterfaceLuid = a.Luid;
-            // InterfaceAndOperStatusFlags.HardwareInterface
-            let hardware = GetIfEntry2(&mut row) == 0 && row.InterfaceAndOperStatusFlags._bitfield & 1 != 0;
-            out.push(Adapter {
-                guid: if a.AdapterName.is_null() {
-                    String::new()
-                } else {
-                    CStr::from_ptr(a.AdapterName as *const _).to_string_lossy().into()
-                },
-                name: wide_ptr(a.FriendlyName),
-                description: wide_ptr(a.Description),
-                if_type: a.IfType,
-                hardware,
-            });
+            visit(a);
         }
     }
+    true
+}
+
+fn adapter_list() -> Vec<Adapter> {
+    let flags = GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut out = Vec::new();
+    visit_adapters(flags, |a| unsafe {
+        let mut row: MIB_IF_ROW2 = zeroed();
+        row.InterfaceLuid = a.Luid;
+        // InterfaceAndOperStatusFlags.HardwareInterface
+        let hardware = GetIfEntry2(&mut row) == 0 && row.InterfaceAndOperStatusFlags._bitfield & 1 != 0;
+        out.push(Adapter {
+            guid: if a.AdapterName.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(a.AdapterName as *const _).to_string_lossy().into()
+            },
+            name: wide_ptr(a.FriendlyName),
+            description: wide_ptr(a.Description),
+            if_type: a.IfType,
+            hardware,
+        });
+    });
     out
 }
 

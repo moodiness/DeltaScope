@@ -642,7 +642,7 @@ unsafe fn read_shadow_copies() -> Result<Vec<SysItem>, &'static str> {
 
 /// The objects a WMI query returns; Err when the query fails or an object takes too long to come
 /// (an incomplete list would show shadow copies as deleted).
-unsafe fn wmi_objects(svc: &IWbemServices, query: &str) -> Result<Vec<IWbemClassObject>, &'static str> {
+pub(super) unsafe fn wmi_objects(svc: &IWbemServices, query: &str) -> Result<Vec<IWbemClassObject>, &'static str> {
     const FAILED: &str = "The Volume Shadow Copy service did not answer";
     let en = svc
         .ExecQuery(
@@ -842,7 +842,7 @@ fn file_name(p: &Path) -> String {
 /// levels below the AppData folders (other editions and other browsers built on Chromium, such as
 /// "BraveSoftware\Brave-Origin\User Data"), named after their folders. Apps built on Electron keep
 /// a "Local State" file too, but not in a "User Data" folder: they are not browsers.
-fn chromium_roots(local: Option<&Path>, roaming: Option<&Path>) -> Vec<(String, PathBuf)> {
+pub(super) fn chromium_roots(local: Option<&Path>, roaming: Option<&Path>) -> Vec<(String, PathBuf)> {
     let mut roots: Vec<(String, PathBuf)> = Vec::new();
     for &(browser, in_roaming, dir) in CHROMIUM_BROWSERS {
         if let Some(base) = if in_roaming { roaming } else { local } {

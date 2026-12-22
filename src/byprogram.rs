@@ -89,6 +89,7 @@ impl Seen {
 
     /// A comparison may include the time of the last change from the background log.
     pub fn of_change(c: &Change) -> Seen {
+        let c = &*crate::identity::shared(c);
         let action = match c.kind {
             ChangeKind::Added => Action::Created,
             ChangeKind::Deleted => Action::Deleted,

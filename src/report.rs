@@ -94,6 +94,7 @@ pub fn write_html(r: &CompareResult, path: &str) -> io::Result<()> {
     // Item layout: [category index, kind, path, summary, noise, point of interest, reason, signature, details]
     s.push_str(",\"items\":[");
     for (i, c) in items.iter().enumerate() {
+        let c = &*crate::identity::shared(c);
         if i > 0 {
             s.push(',');
         }
@@ -174,6 +175,7 @@ pub fn write_csv(r: &CompareResult, path: &str) -> io::Result<()> {
     let mut line = String::with_capacity(1024);
     let mut info = String::new();
     for c in &r.changes {
+        let c = &*crate::identity::shared(c);
         line.clear();
         info.clear();
         for (i, (k, v)) in c.info.iter().enumerate() {
@@ -411,7 +413,7 @@ pub fn write_json(r: &CompareResult, path: &str) -> io::Result<()> {
     s.push_str(",\n\"changes\":[");
     for (i, c) in r.changes.iter().enumerate() {
         s.push_str(if i == 0 { "\n" } else { ",\n" });
-        json_change(&mut s, c, kind_text(r, c));
+        json_change(&mut s, &crate::identity::shared(c), kind_text(r, c));
         if s.len() >= FLUSH_AT {
             w.write_all(s.as_bytes())?;
             s.clear();
@@ -741,6 +743,59 @@ fn create(path: &str) -> io::Result<BufWriter<File>> {
         }
     }
     Ok(BufWriter::with_capacity(FLUSH_AT, File::create(path)?))
+}
+
+/// A standalone identity report deliberately has no snapshot headers, machine
+/// name, account, profile path, or source path unless values were requested.
+pub fn write_identity<'a>(rows: impl Iterator<Item = &'a crate::identity::Row>, path: &str, json: bool, reveal: bool) -> io::Result<()> {
+    let mut w = create(path)?;
+    let fields = ["Scope", "Identifier", "Context", "Status", "Before", "After", "Source", "Evidence", "Purpose", "Persistence"];
+    if json {
+        w.write_all(b"[\n")?;
+    } else {
+        writeln!(w, "\u{feff}{}\r", fields.join(","))?;
+    }
+    let mut line = String::new();
+    for (i, row) in rows.enumerate() {
+        let private = |key| if reveal { row.get(key) } else { crate::identity::HIDDEN };
+        let values = [
+            row.get("Scope"),
+            row.get("Identifier"),
+            private("Context"),
+            row.state.label(),
+            row.visible(true, reveal),
+            row.visible(false, reveal),
+            private("Source"),
+            row.get("Evidence"),
+            row.get("Purpose"),
+            row.get("Persistence"),
+        ];
+        line.clear();
+        if json && i > 0 {
+            line.push_str(",\n");
+        }
+        if json {
+            line.push('{');
+        }
+        for (j, s) in values.iter().enumerate() {
+            if j > 0 {
+                line.push(',');
+            }
+            if json {
+                json_str(&mut line, fields[j]);
+                line.push(':');
+                json_str(&mut line, s);
+            } else {
+                csv_field(&mut line, s);
+            }
+        }
+        line.push_str(if json { "}" } else { "\r\n" });
+        w.write_all(line.as_bytes())?;
+    }
+    if json {
+        w.write_all(b"\n]\n")?;
+    }
+    w.flush()
 }
 
 #[cfg(test)]

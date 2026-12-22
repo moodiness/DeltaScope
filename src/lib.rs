@@ -13,6 +13,7 @@ mod dircompare;
 mod etw;
 mod gui;
 mod history;
+mod identity;
 mod json;
 mod loads;
 mod loldrivers;

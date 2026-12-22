@@ -5,6 +5,7 @@
 # details of a PC: never commit one. /loldrivers.txt is the downloaded driver list;
 # assets/loldrivers.txt is the built-in one and stays.
 *.dsnap
+*.dsid
 /Snapshots/
 /Background log/
 /Kept files/

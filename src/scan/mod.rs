@@ -16,6 +16,7 @@ pub mod executed;
 pub mod files;
 pub mod filters;
 pub mod hidden;
+pub mod identity;
 pub mod important_events;
 pub mod jumplist;
 pub mod locked;
