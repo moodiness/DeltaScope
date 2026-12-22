@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.11.0](https://github.com/moodiness/DeltaScope/compare/v1.10.0...v1.11.0) (2026-12-22)
+
+
+### Features
+
+* **identity:** inventory and compare Windows identifiers ([88bdd14](https://github.com/moodiness/DeltaScope/commit/88bdd1498984d32d683e41a921fad712c78c824a))
+
 ## [1.10.0](https://github.com/moodiness/DeltaScope/compare/v1.9.0...v1.10.0) (2026-12-20)
 
 
