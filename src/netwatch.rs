@@ -374,13 +374,28 @@ fn prog<'a>(programs: &'a mut HashMap<String, Prog>, image: &str, pid: u32, time
 
 /// The network activity seen while watching, per program.
 pub struct NetWatch {
+    activity: std::sync::OnceLock<crate::activity::Tap>,
     st: Mutex<State>,
     source: Source,
 }
 
+/// Kernel-Network reports the process end as saddr/sport on loopback TCP
+/// receives too. Direction indicates the data transfer, not the order of the
+/// endpoints. Canonicalize mapped IPv4 for comparison with the socket tables.
+fn activity_tuple(a: (IpAddr, u16), b: (IpAddr, u16), remote: (IpAddr, u16), udp: bool) -> crate::activity::Tuple {
+    let a = (a.0.to_canonical(), a.1);
+    let b = (b.0.to_canonical(), b.1);
+    let (local, remote) = if a == remote { (b, a) } else { (a, b) };
+    crate::activity::Tuple { local: local.into(), remote: remote.into(), udp }
+}
+
 impl NetWatch {
     pub fn new(source: Source) -> Arc<NetWatch> {
-        Arc::new(NetWatch { st: Mutex::new(State::default()), source })
+        Arc::new(NetWatch { activity: Default::default(), st: Mutex::new(State::default()), source })
+    }
+
+    pub(crate) fn set_activity(&self, tap: Option<crate::activity::Tap>) {
+        if let Some(t) = tap { let _ = self.activity.set(t); }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -410,6 +425,18 @@ impl NetWatch {
         let mut st = self.lock();
         st.packets += 1;
         let remote = st.remote_of(a, b);
+        // UDP receive events use wire order, unlike TCP. This matters when both
+        // ends are local, where matching the IP alone cannot find the peer.
+        let remote = if proto == Proto::Udp && !sent && st.is_local(&a.0) && st.is_local(&b.0) {
+            (a.0.to_canonical(), a.1)
+        } else {
+            remote
+        };
+        if let Some(t) = self.activity.get() {
+            let tuple = activity_tuple(a, b, remote, proto == Proto::Udp);
+            let kind = crate::activity::Kind::Net { tuple, connect: false, incoming: !sent };
+            t.send(pid, time, kind, if sent { 0 } else { size }, if sent { size } else { 0 });
+        }
         let (sent, received) = if sent { (size, 0) } else { (0, size) };
         st.record(Seen { pid, image, proto, remote, time, sent, received, connection: false, incoming: false, already: false });
     }
@@ -418,7 +445,17 @@ impl NetWatch {
     pub(crate) fn connection(&self, pid: u32, image: &str, a: (IpAddr, u16), b: (IpAddr, u16), incoming: bool, time: u64) {
         let mut st = self.lock();
         let remote = st.remote_of(a, b);
+        if let Some(t) = self.activity.get() {
+            let tuple = activity_tuple(a, b, remote, false);
+            t.send(pid, time, crate::activity::Kind::Net { tuple, connect: true, incoming }, 0, 0);
+        }
         st.record(Seen { pid, image, proto: Proto::Tcp, remote, time, sent: 0, received: 0, connection: true, incoming, already: false });
+    }
+
+    pub(crate) fn disconnect(&self, pid: u32, a: (IpAddr, u16), b: (IpAddr, u16), time: u64) {
+        let Some(t) = self.activity.get() else { return };
+        let tuple = crate::activity::Tuple { local: (a.0.to_canonical(), a.1).into(), remote: (b.0.to_canonical(), b.1).into(), udp: false };
+        t.send(pid, time, crate::activity::Kind::Disconnect(tuple), 0, 0);
     }
 
     /// A connection read in the connection table. `new`: not there at the last reading.
@@ -435,6 +472,9 @@ impl NetWatch {
         let name = name.trim_end_matches('.');
         if name.is_empty() {
             return;
+        }
+        if let Some(t) = self.activity.get() {
+            t.send(pid, time, crate::activity::Kind::Dns { name: name.into(), addresses: results.into() }, 0, 0);
         }
         let addrs = parse_results(results);
         let mut st = self.lock();
@@ -601,6 +641,10 @@ impl Poller {
         for c in conns {
             let image = self.images.get(&c.2).cloned().unwrap_or_else(|| format!("process {}", c.2));
             let incoming = listeners.contains(&(c.2, c.0 .1));
+            if let Some(t) = w.activity.get().filter(|_| !self.known.contains(&c)) {
+                let tuple = crate::activity::Tuple { local: c.0.into(), remote: c.1.into(), udp: false };
+                t.send(c.2, now, crate::activity::Kind::Net { tuple, connect: true, incoming }, 0, 0);
+            }
             w.open_connection(c.2, &image, c.1, incoming, !self.known.contains(&c), already, now);
             seen.insert(c);
         }
@@ -611,7 +655,7 @@ impl Poller {
 
 /// The TCP connections (local end, remote end, process ID), and the (process ID, port) of the
 /// listening sockets.
-fn tcp_connections() -> (Vec<ConnKey>, HashSet<(u32, u16)>) {
+pub(crate) fn tcp_connections() -> (Vec<ConnKey>, HashSet<(u32, u16)>) {
     let mut conns = Vec::new();
     let mut listeners = HashSet::new();
     for af in [AF_INET, AF_INET6] {

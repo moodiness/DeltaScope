@@ -6,6 +6,10 @@
 # assets/loldrivers.txt is the built-in one and stays.
 *.dsnap
 *.dsid
+*.dsact
+*.pcapng
+DeltaScope_capture_*/
+DeltaScope_anonymous_*/
 /Snapshots/
 /Background log/
 /Kept files/

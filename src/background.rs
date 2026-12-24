@@ -784,6 +784,7 @@ pub fn run() -> i32 {
 
     let s = Settings::load();
     let o = MonitorOptions {
+        activity: None,
         files: true,
         file_roots: Vec::new(),
         exclude: vec![settings::snapshot_dir(), log_dir().to_string_lossy().to_string()],

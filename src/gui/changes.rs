@@ -311,6 +311,7 @@ pub struct Row<'a> {
 }
 
 pub enum TableAction {
+    Activity(usize),
     None,
     Open(usize),
     /// Show only, or hide, a program picked in a row's menu
@@ -489,6 +490,10 @@ pub fn table<'a>(
             }
             if c.program().is_some() {
                 resp.context_menu(|ui| {
+                    if live && ui.button("Process Activity…").clicked() {
+                        action = TableAction::Activity(idx);
+                        ui.close();
+                    }
                     if let Some(p) = program_menu(ui, c) {
                         action = TableAction::Program(p);
                     }

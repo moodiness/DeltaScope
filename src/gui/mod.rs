@@ -14,6 +14,9 @@ mod process_view;
 mod read_view;
 mod script_view;
 mod live;
+mod activity_view;
+mod activity_chart;
+mod traffic_view;
 mod results;
 mod snapshots;
 mod timeline_view;
@@ -555,6 +558,9 @@ impl App {
                 self.live.follow_reads();
             }
             self.live.start_now();
+            if matches!(v.as_str(), "activity" | "packets" | "activity-chart") {
+                self.live.show_activity(v.as_str());
+            }
             // "network|<program>": the network activity, that program selected
             if let Some(rest) = v.strip_prefix("network-day|") {
                 self.live.show_network_day(rest);
@@ -821,7 +827,7 @@ impl App {
                 ui.label(RichText::new("Δ").size(24.0).strong().color(accent(ui)));
                 ui.label(RichText::new("DeltaScope").size(19.0).strong());
                 ui.add_space(18.0);
-                let live_label = if self.live.running() { "● Live" } else { "Live monitor" };
+                let live_label = self.live.activity.capture_label().unwrap_or(if self.live.running() { "● Live" } else { "Live monitor" });
                 let tabs = [
                     (Tab::Snapshots, "Snapshots"),
                     (Tab::Results, "Results"),
@@ -1007,6 +1013,11 @@ impl eframe::App for App {
         self.poll_update_check();
         self.live.poll();
         self.top_bar(ui);
+        if self.live.activity.capture_label().is_some() {
+            egui::Panel::top("active-packet-capture").show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| self.live.activity.traffic.badge(ui));
+            });
+        }
         self.update_bar(ui);
         self.toast_bar(ui);
         // A snapshot dropped on the window opens
@@ -1048,7 +1059,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.live.stop();
+        self.live.shutdown();
         if let Some(j) = &self.job {
             j.progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }

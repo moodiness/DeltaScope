@@ -3,6 +3,8 @@
 //! (src/main.rs) with its window, DeltaScope-cli.exe (src/cli_main.rs) in a console.
 
 mod actions;
+mod activity;
+mod capture;
 mod background;
 mod byprogram;
 mod delete;

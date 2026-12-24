@@ -217,6 +217,7 @@ from a terminal.
   shadow copy: UTF-8, UTF-16 and ANSI files, files up to 16 MB. "Copy as a diff" gives them as
   `diff -u` writes them. `DeltaScope-cli diff` compares two files, `compare --diffs` prints the
   lines changed in each modified text file that has an earlier version.
+- **[Process Activity and Packet Capture](docs/process-activity.md)** in Live monitor follow individual process lifetimes, memory, network transfers and file activity on synchronized charts. Save a Live session to inspect exited processes. Optional, targeted packet capture can export PCAPNG with attribution metadata when an installed Windows provider supplies raw frames.
 - **Network activity per program** ("Network activity" in the live monitor, `DeltaScope-cli
   network`): which programs talk to which hosts, as it happens. As administrator, every TCP and UDP
   packet is counted per program and per host, sent and received, with the names each program looks

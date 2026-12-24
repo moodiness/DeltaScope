@@ -75,6 +75,7 @@ Usage:
                             program reads; a summary per program and file is printed at the end
       --include-noise       Also shows noise
       --log <file.csv>      Also writes the events to a CSV file (those the program filters keep)
+      --activity <file.dsact>   Live process activity (also .json, .csv or .html). Optional --interval-ms 100|250|500|1000|2000, --regions
       --by-program <file.html>  When it stops, writes the changes grouped by the program that made
                             them (those the program filters keep)
       --duration <seconds>  Stops after this time
@@ -1933,8 +1934,13 @@ fn monitor(a: &mut Args) -> Result<(), Fail> {
     o.system = !a.flag("--no-system");
     o.programs = !a.flag("--no-programs");
     o.reads = a.flag("--reads");
-    // Shown by the "network" command
-    o.network = false;
+    let activity = a.value("--activity")?;
+    o.network = activity.is_some();
+    if activity.is_some() {
+        let interval = a.value("--interval-ms")?.unwrap_or_else(|| "500".into()).parse().ok()
+            .filter(|n| crate::activity::INTERVALS.contains(n)).ok_or_else(|| Fail::Usage("Invalid sampling interval".into()))?;
+        o.activity = Some(crate::activity::Config { interval, regions: a.flag("--regions"), ..Default::default() });
+    }
     let programs = ProgramFilter::from_lists(&a.values("--program")?, &a.values("--hide-program")?);
     if !o.programs && !programs.is_empty() {
         return Err(Fail::Usage("--program and --hide-program need the program of each change: leave out --no-programs.".into()));
@@ -1972,7 +1978,7 @@ fn monitor(a: &mut Args) -> Result<(), Fail> {
         }
         None => None,
     };
-    if !o.files && !o.registry && !o.system {
+    if !o.files && !o.registry && !o.system && o.activity.is_none() {
         return Err(Fail::Usage("Nothing to watch.".into()));
     }
     let reads = o.reads;
@@ -2036,10 +2042,18 @@ fn monitor(a: &mut Args) -> Result<(), Fail> {
                 }
             }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            // Counters can be the only producer when changes and ETW are off.
+            Err(_) if activity.is_some() => std::thread::sleep(Duration::from_millis(100)),
             Err(_) => break,
         }
     }
     m.stop();
+    if let (Some(path), Some(w)) = (activity, &m.activity) {
+        let mut session = w.session.lock().unwrap();
+        session.filter_programs(&programs);
+        crate::activity::export::write(std::path::Path::new(&absolute(&path)), &session)
+            .map_err(|e| Fail::Error(e.to_string()))?;
+    }
     if let Some(r) = m.reads() {
         print_reads(&r.list(), &programs);
     }
@@ -2055,6 +2069,9 @@ fn monitor(a: &mut Args) -> Result<(), Fail> {
         let f = absolute(f);
         let source = format!("Live monitor, {}", text::duration(t.elapsed()));
         report::write_by_program_html(&groups, &source, &f).map_err(|e| Fail::Error(format!("{}: {}", f, e)))?;
+        if let Some(w) = &m.activity {
+            crate::activity::export::companion(&f, &w.session.lock().unwrap()).map_err(|e| Fail::Error(e.to_string()))?;
+        }
         say(&format!("Changes by program: {}{}", f, untraced_note(&groups)));
     }
     Ok(())
