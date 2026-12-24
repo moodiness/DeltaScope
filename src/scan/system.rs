@@ -2311,7 +2311,7 @@ fn modules(col: &mut Collector) {
 // ---------------------------------------------------------------------------------------------
 
 /// (address, port, owning process ID) of the TCP listeners or the UDP endpoints.
-fn socket_table(tcp: bool, af: u32) -> Vec<(String, u16, u32)> {
+pub(crate) fn socket_table(tcp: bool, af: u32) -> Vec<(String, u16, u32)> {
     let mut out = Vec::new();
     let get = |buf: *mut c_void, size: &mut u32| unsafe {
         if tcp {

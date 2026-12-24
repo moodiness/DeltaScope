@@ -17,6 +17,8 @@ const MAX_EVENTS: usize = 2_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LiveView {
+    Activity,
+    Capture,
     Changes,
     Network,
     Processes,
@@ -27,6 +29,10 @@ enum LiveView {
 
 pub struct LiveTab {
     monitor: Option<Monitor>,
+    pub(super) activity: super::activity_view::Pane,
+    starting: Option<std::thread::JoinHandle<Monitor>>,
+    finishing: Option<std::thread::JoinHandle<()>>,
+    period: Option<(u64, u64)>,
     events: Vec<LiveEvent>,
     filtered: Vec<usize>,
     filters: Filters,
@@ -74,6 +80,10 @@ impl LiveTab {
     pub fn new(s: &Settings) -> LiveTab {
         LiveTab {
             monitor: None,
+            activity: Default::default(),
+            starting: None,
+            finishing: None,
+            period: None,
             events: Vec::new(),
             filtered: Vec::new(),
             filters: Filters::new(s.hide_noise),
@@ -110,8 +120,13 @@ impl LiveTab {
         }
     }
 
+    pub fn show_activity(&mut self, view: &str) {
+        self.view = if view == "packets" { LiveView::Capture } else { LiveView::Activity };
+        self.activity.auto_chart = view == "activity-chart";
+    }
+
     pub fn running(&self) -> bool {
-        self.monitor.is_some()
+        self.monitor.is_some() || self.starting.is_some()
     }
 
     /// Starts watching (used by the self-test).
@@ -168,6 +183,7 @@ impl LiveTab {
 
     fn start(&mut self) {
         let o = MonitorOptions {
+            activity: Some(crate::activity::Config { focus: Vec::new(), ..self.activity.config.clone() }),
             files: self.files,
             file_roots: Vec::new(),
             exclude: vec![settings::snapshot_dir()],
@@ -183,7 +199,14 @@ impl LiveTab {
                 ..Default::default()
             }),
         };
-        self.monitor = Some(Monitor::start(o));
+        self.status = "Starting collectors…".into();
+        self.starting = Some(std::thread::spawn(move || Monitor::start(o)));
+    }
+
+    fn attach(&mut self, monitor: Monitor) {
+        self.monitor = Some(monitor);
+        self.activity.attach(self.monitor.as_ref().and_then(|m| m.activity.as_ref()).map(|a| a.session.clone()));
+        self.period = None;
         self.net.set(self.monitor.as_ref().and_then(|m| m.network()));
         self.procs.set(self.monitor.as_ref().map(|m| m.processes()), self.monitor.as_ref().is_some_and(|m| m.traces_command_lines()));
         self.loads.set(self.monitor.as_ref().and_then(|m| m.loads()));
@@ -197,12 +220,24 @@ impl LiveTab {
     }
 
     pub fn stop(&mut self) {
+        if let Some(t) = self.starting.take() {
+            self.finishing = Some(std::thread::spawn(move || {
+                if let Ok(mut m) = t.join() { m.stop(); }
+            }));
+        }
         if let Some(mut m) = self.monitor.take() {
-            m.stop();
+            self.activity.stop();
+            self.finishing = Some(std::thread::spawn(move || m.stop()));
         }
         if let Some(t) = self.started.take() {
             self.ran_for += t.elapsed();
         }
+    }
+
+    pub fn shutdown(&mut self) {
+        self.stop();
+        if let Some(c) = &mut self.activity.traffic.capture { c.join(); }
+        if let Some(t) = self.finishing.take() { let _ = t.join(); }
     }
 
     fn clear(&mut self) {
@@ -219,6 +254,20 @@ impl LiveTab {
 
     /// Takes the new events from the monitor (called every frame, also when another tab is shown).
     pub fn poll(&mut self) {
+        self.activity.poll();
+        if self.starting.as_ref().is_some_and(|t| t.is_finished()) {
+            match self.starting.take().unwrap().join() {
+                Ok(m) => self.attach(m),
+                Err(_) => self.activity.message = "Live monitor failed to start".into(),
+            }
+        }
+        if self.finishing.as_ref().is_some_and(|t| t.is_finished()) {
+            let _ = self.finishing.take().unwrap().join();
+        }
+        if self.activity.open {
+            self.activity.open = false;
+            self.view = LiveView::Activity;
+        }
         let Some(m) = &self.monitor else { return };
         self.status = m.status();
         // The files read: the programs of the program filter
@@ -230,7 +279,7 @@ impl LiveTab {
         for ev in m.events().try_iter().take(100_000) {
             self.counts.add(&ev.change);
             let i = self.events.len();
-            let keep = !self.paused && !self.dirty && self.filters.matches(&ev.change, &needle);
+            let keep = self.period.is_none_or(|(a, b)| (a..=b).contains(&ev.time)) && !self.paused && !self.dirty && self.filters.matches(&ev.change, &needle);
             self.events.push(ev);
             if keep {
                 self.filtered.push(i);
@@ -247,7 +296,7 @@ impl LiveTab {
 
     fn refilter(&mut self) {
         let needle = self.filters.search.to_lowercase();
-        self.filtered = self.events.iter().enumerate().filter(|(_, e)| self.filters.matches(&e.change, &needle)).map(|(i, _)| i).collect();
+        self.filtered = self.events.iter().enumerate().filter(|(_, e)| self.period.is_none_or(|(a, b)| (a..=b).contains(&e.time)) && self.filters.matches(&e.change, &needle)).map(|(i, _)| i).collect();
         self.dirty = false;
     }
 
@@ -364,7 +413,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
         } else {
             let b = egui::Button::new(RichText::new("▶  Start watching").size(15.0).color(Color32::WHITE)).fill(Color32::from_rgb(40, 140, 70));
-            if ui.add_enabled(l.files || l.registry || l.system || l.network, b).clicked() {
+            if ui.add_enabled(l.finishing.is_none() && !l.activity.busy() && l.activity.capture_label().is_none(), b).clicked() {
                 l.start();
             }
         }
@@ -395,6 +444,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let d = crate::vault::dir();
             let _ = std::fs::create_dir_all(&d);
             let _ = open_file(&d.to_string_lossy());
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        let running = l.running();
+        if l.finishing.is_some() {
+            ui.spinner();
+            ui.weak("Stopping Windows event tracing…");
+            if l.activity.session.as_ref().is_some_and(|s| s.try_lock().is_ok_and(|s| s.stopped)) {
+                l.activity.controls(ui, false);
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        } else {
+            l.activity.controls(ui, running);
         }
     });
     // Watching in the background
@@ -527,7 +589,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ui.label(format!("Watching for {}", duration_text(l.elapsed())));
             ui.label(RichText::new(&l.status).weak());
         });
-    } else if l.events.is_empty() && !l.net.has_watch() {
+    } else if l.events.is_empty() && !l.net.has_watch() && l.activity.session.is_none() {
         ui.add_space(30.0);
         ui.vertical_centered(|ui| {
             ui.label(RichText::new("See every change the moment it happens").size(20.0).strong());
@@ -546,7 +608,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     // The changes, or the network activity
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
+        ui.selectable_value(&mut l.view, LiveView::Activity, RichText::new("Process Activity").strong());
+        ui.selectable_value(&mut l.view, LiveView::Capture, RichText::new("Packet Capture").strong());
         ui.selectable_value(&mut l.view, LiveView::Changes, RichText::new(format!("Changes ({})", text::num(l.events.len() as u64))).strong());
         let n = l.net.programs();
         let label = if n == 0 { "Network activity".to_string() } else { format!("Network activity ({})", text::plural(n as u64, "program")) };
@@ -568,6 +632,24 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ui.selectable_value(&mut l.view, LiveView::Scripts, RichText::new(label).strong())
             .on_hover_text("PowerShell, VBScript, JScript, macros and .NET code that programs ran, as the antimalware scans saw them (administrators)");
     });
+    if l.starting.is_some() {
+        ui.spinner();
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+        finish(app, msg);
+        return;
+    }
+    if matches!(l.view, LiveView::Activity | LiveView::Capture) {
+        let running = l.running();
+        l.activity.show(ui, l.view == LiveView::Capture, running);
+        if let Some(period) = l.activity.changes.take() {
+            l.period = Some(period);
+            l.view = LiveView::Changes;
+            l.selected = None;
+            l.refilter();
+        }
+        finish(app, msg);
+        return;
+    }
     if l.view == LiveView::Network {
         let running = l.running();
         super::network_view::show(ui, &mut l.net, running);
@@ -600,6 +682,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     ui.horizontal(|ui| {
+        if let Some((a, b)) = l.period {
+            if ui.button(format!("{} – {} ×", win::format_time_ms(a), win::format_time_ms(b))).clicked() {
+                l.period = None;
+                l.refilter();
+            }
+        }
         ui.checkbox(&mut l.follow, "Follow the newest").on_hover_text("Keep the newest change in view");
         if ui.checkbox(&mut l.paused, "Freeze the list").on_hover_text("Changes are still recorded, the list stops moving").changed() && !l.paused {
             l.dirty = true;
@@ -642,6 +730,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         });
     });
 
+    if let Some(Ok(path)) = &msg {
+        if l.activity.session.is_some() && !l.activity.restored && [".html", ".csv", ".json"].iter().any(|ext| path.ends_with(ext)) {
+            l.activity.companion(path.clone(), l.filters.programs().clone());
+        }
+    }
     // Which program made each change: traced as administrator
     let programs = l.monitor.as_ref().is_some_and(|m| m.programs_traced()) || l.events.iter().rev().take(200).any(|e| e.change.program().is_some());
     let program_box = if programs || win::is_admin() { ProgramBox::Yes } else { ProgramBox::NotTraced };
@@ -685,6 +778,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         action = changes::table(ui, "live-table", &l.filtered, &get, &mut l.selected, follow, true, programs);
     });
 
+    if let TableAction::Activity(i) = &action {
+        if let Some(ev) = l.events.get(*i) {
+            l.activity.pick_program(ev.change.program().unwrap_or_default(), ev.time);
+            l.view = LiveView::Activity;
+        }
+    }
     let open = match (&action, &detail) {
         (TableAction::Open(i), _) => Some(*i),
         (_, DetailAction::Open) => l.selected,

@@ -68,7 +68,7 @@ const NETWORK_KEYWORDS: u64 = 0x10 | 0x20;
 /// The DNS client's events
 const DNS_KEYWORDS: u64 = 0x8000_0000_0000_0000;
 /// The network events read: data sent and received (TCP, UDP), connections made and accepted
-const NETWORK_EVENTS: [u16; 12] = [10, 11, 12, 15, 26, 27, 28, 31, 42, 43, 58, 59];
+const NETWORK_EVENTS: [u16; 14] = [10, 11, 12, 13, 15, 26, 27, 28, 29, 31, 42, 43, 58, 59];
 /// The DNS events read: a lookup done (with its program), the answer received
 const DNS_EVENTS: [u16; 2] = [3008, 3020];
 /// Microsoft-Windows-PowerShell: the script blocks PowerShell runs.
@@ -155,6 +155,7 @@ pub struct Process {
 /// What a trace session follows.
 #[derive(Default)]
 pub struct TraceOptions {
+    pub activity: Option<crate::activity::Tap>,
     /// Remember every write and every process until the trace stops (for a recording);
     /// otherwise only the last few minutes are kept.
     pub keep_all: bool,
@@ -635,6 +636,9 @@ impl Tracer {
         let user_sid = current_user_sid().unwrap_or_default();
         let trace = Arc::new(AtomicU64::new(INVALID_PROCESSTRACE_HANDLE));
         let net = o.network.then(|| NetWatch::new(crate::netwatch::Source::Trace));
+        if let Some(net) = &net {
+            net.set_activity(o.activity.clone());
+        }
         let mut tracer = Tracer {
             shared: shared.clone(),
             name: name.clone(),
@@ -652,6 +656,7 @@ impl Tracer {
         // The consumer first, so that no event is lost between enabling a provider and reading.
         let (tx, rx) = crossbeam_channel::bounded::<bool>(1);
         let consumer = Consumer {
+            activity: o.activity.clone(),
             shared,
             devices: device_map(),
             user_sid,
@@ -692,7 +697,7 @@ impl Tracer {
         let mut providers = vec![(PROCESS_PROVIDER, process, TRACE_LEVEL_INFORMATION)];
         if o.changes || o.reads.is_some() {
             let mut file = if o.changes { FILE_KEYWORDS } else { FILE_NAME_KEYWORDS };
-            if o.reads.is_some() {
+            if o.reads.is_some() || o.activity.as_ref().is_some_and(|a| a.files) {
                 file |= FILE_READ_KEYWORDS;
             }
             providers.push((FILE_PROVIDER, file, TRACE_LEVEL_INFORMATION));
@@ -904,9 +909,15 @@ impl Tracer {
 
     /// Ends the session. The events still in its buffers are read first (at most a few seconds).
     pub fn stop(&self) {
+        self.stop_events();
         if let Some(k) = &self.kernel {
             k.stop();
         }
+    }
+
+    /// The separate kernel command-line logger can take seconds to close on some builds.
+    /// Drain the event providers before waiting for it so it cannot extend activity history.
+    pub(crate) fn stop_events(&self) {
         let session = self.session.swap(0, Relaxed);
         if session == 0 {
             return;
@@ -1104,7 +1115,7 @@ fn current_control_set() -> String {
     format!("ControlSet{:03}", n)
 }
 
-fn current_user_sid() -> Option<String> {
+pub(crate) fn current_user_sid() -> Option<String> {
     unsafe {
         let mut token: HANDLE = std::ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
@@ -1212,6 +1223,7 @@ fn ends_with_ci(s: &str, suffix: &str) -> bool {
 
 /// Lives on the thread that reads the session (ProcessTrace calls back on that thread only).
 struct Consumer {
+    activity: Option<crate::activity::Tap>,
     shared: Arc<Shared>,
     devices: Vec<(String, String)>,
     user_sid: String,
@@ -1416,6 +1428,9 @@ impl Consumer {
         let program = if driver { self.kernel_program.clone() } else { self.cached_image(pid) };
         let (base, size) = (f.num("ImageBase").unwrap_or(0), f.num("ImageSize").unwrap_or(0));
         let reason = |p: &str| if driver { Some(crate::loads::DRIVER_REASON) } else { crate::loads::dll_reason(p, &self.windows_dlls) };
+        if let Some(a) = &self.activity {
+            a.send(pid, time, crate::activity::Kind::Module(path.clone()), 0, 0);
+        }
         let added = log.add(pid, &program, &path, base, size, time, driver, reason);
         if !added.first {
             return;
@@ -1443,6 +1458,10 @@ impl Consumer {
         // Where the program asked the thread to start; the kernel's address is a wrapper of ntdll
         let start = f.num("Win32StartAddr").filter(|&a| a != 0).or_else(|| f.num("StartAddr")).unwrap_or(0);
         let thread = f.num("ThreadID").unwrap_or(0) as u32;
+        if let Some(a) = &self.activity {
+            a.send(creator, time, crate::activity::Kind::Thread { peer: target, incoming: false }, 0, 0);
+            a.send(target, time, crate::activity::Kind::Thread { peer: creator, incoming: true }, 0, 0);
+        }
         self.notice(Notice::Thread { creator, creator_image, target, target_image, thread, start, time });
     }
 
@@ -1562,6 +1581,10 @@ impl Consumer {
         // Network byte order too
         let port = |name: &str| f.num(name).map(|p| (p as u16).swap_bytes());
         let (Some(d), Some(s), Some(dp), Some(sp)) = (addr("daddr"), addr("saddr"), port("dport"), port("sport")) else { return };
+        if matches!(id, 13 | 29) {
+            net.disconnect(pid, (s, sp), (d, dp), time);
+            return;
+        }
         let image = self.cached_image(pid);
         match id {
             12 | 28 => net.connection(pid, &image, (s, sp), (d, dp), false, time),
@@ -1600,6 +1623,19 @@ impl Consumer {
     fn on_process(&self, id: u16, f: &Fields, time: u64) {
         let Some(pid) = f.num("ProcessID") else { return };
         let pid = pid as u32;
+        if let Some(a) = &self.activity {
+            use crate::activity::Kind;
+            let event = if id == 1 {
+                Kind::Start {
+                    created: f.num("CreateTime").unwrap_or(0),
+                    parent: f.num("ParentProcessID").unwrap_or(0) as u32,
+                    path: f.text("ImageName").map(|n| dos_path(&n, &self.devices)).unwrap_or_default(),
+                }
+            } else {
+                Kind::Exit
+            };
+            a.send(pid, time, event, 0, 0);
+        }
         self.images.borrow_mut().remove(&pid);
         self.read_pids.borrow_mut().1.remove(&pid);
         if id == 1 {
@@ -1664,6 +1700,20 @@ impl Consumer {
     }
 
     fn on_file(&self, id: u16, f: &Fields, pid: u32, time: u64) {
+        if let Some(a) = self.activity.as_ref().filter(|a| a.files && pid != self.own_pid) {
+            use crate::activity::Kind;
+            if matches!(id, 15 | 16) {
+                let path = f.num("FileKey").and_then(|k| self.names.borrow().get(&k).map(|n| n.upper.to_string())).unwrap_or_default();
+                let kind = if id == 15 { Kind::Read(path) } else { Kind::Write(path) };
+                a.send(pid, time, kind, f.num("IOSize").or_else(|| f.num("IoSize")).unwrap_or_default(), 0);
+            } else if matches!(id, 26 | 27 | 30) {
+                if let Some(name) = f.text(if id == 30 { "FileName" } else { "FilePath" }) {
+                    let path = dos_path(&name, &self.devices);
+                    let kind = match id { 30 => Kind::Create(path), 26 => Kind::Delete(path), _ => Kind::Rename(path) };
+                    a.send(pid, time, kind, 0, 0);
+                }
+            }
+        }
         match id {
             // NameCreate: the name of a file key, given when the file is first opened
             10 => {
@@ -2270,6 +2320,7 @@ mod tests {
             key_names: RefCell::new(KeyNames::default()),
             identifier_reads: RefCell::new(HashMap::new()),
             dump: None,
+            activity: None,
             own_pid: 0,
             net: Some(NetWatch::new(crate::netwatch::Source::Trace)),
             images: RefCell::new(HashMap::new()),

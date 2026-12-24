@@ -1,0 +1,34 @@
+<section id="dsactivity">
+<style>
+#dsactivity{color-scheme:light dark;font:14px system-ui;display:block;margin:20px auto;padding:24px;max-width:1300px;background:Canvas;color:CanvasText;border:1px solid #8195ac66;border-radius:10px}
+#dsactivity input,#dsactivity select{font:inherit;padding:8px;max-width:100%;margin:5px}
+#dsactivity pre{font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:460px;overflow:auto;line-height:1.55}
+#dsactivity summary{font-weight:bold;cursor:pointer;padding:10px}#dsactivity canvas{width:100%;height:160px}
+</style>
+<h2>Process Activity</h2><p></p><input placeholder="Program, PID or path"><select></select><pre></pre>
+<canvas width="1200" height="180"></canvas><div></div></section>
+<script type="application/json" id="dsactivitydata">/*ACTIVITY*/</script>
+<script>
+(()=>{
+const data=JSON.parse(document.getElementById("dsactivitydata").textContent),root=document.getElementById("dsactivity"),
+q=s=>root.querySelector(s),box=q('select'),find=q('input'),body=q('div'),c=q('canvas').getContext('2d');
+q('p').textContent=data.limitations+' • '+data.gaps.length+' collection gaps • '+data.dropped+' dropped events';
+function draw(){
+ const p=data.processes[+box.value];body.replaceChildren();q('pre').textContent='';c.clearRect(0,0,1200,180);
+ if(!p||!box.options.length)return;
+ q('pre').textContent=p.path+'\n'+(p.summary||'Last observed • '+p.totals.received+' B received • '+p.totals.sent+' B sent')+'\n'+(p.issue||'')+'\nWorking set (blue) • Private (orange) • Private executable (green)';
+ const samples=p.samples,peak=Math.max(1,...samples.flatMap(x=>[x.high_working,x.high_private,x.high_exec]));
+ for(const [key,color] of [['high_working','#3b93df'],['high_private','#e89238'],['high_exec','#18af89']]){
+  c.beginPath();c.strokeStyle=color;c.lineWidth=2;
+  for(const s of samples)if(s[key]!=null)c.lineTo((s.ms-p.first)*1198/Math.max(1,samples.at(-1).ms-p.first),178-s[key]*172/peak);c.stroke()
+ }
+ for(const [name,v] of Object.entries({Overview:{...p,samples:undefined,events:undefined,findings:undefined,regions:undefined},Correlations:p.findings,Samples:p.samples,Events:p.events,Regions:p.regions,Quality:data.gaps})){
+ const d=document.createElement('details'),h=document.createElement('summary'),pre=document.createElement('pre');h.textContent=name;d.append(h,pre);
+ d.ontoggle=()=>pre.textContent=d.open?JSON.stringify(v,null,2):'';body.append(d)
+ }
+}
+function filter(){box.replaceChildren();data.processes.forEach((p,i)=>{const label=p.name+' • '+p.id.pid+' • '+p.path;
+if(label.toLowerCase().includes(find.value.toLowerCase()))box.add(new Option(label,i))});draw()}
+find.oninput=filter;box.onchange=draw;filter()
+})()
+</script>

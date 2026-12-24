@@ -67,6 +67,7 @@ const COPY_WAIT: Duration = Duration::from_millis(1500);
 /// What to watch.
 #[derive(Clone, Debug)]
 pub struct MonitorOptions {
+    pub activity: Option<crate::activity::Config>,
     /// Watch files and folders.
     pub files: bool,
     /// Folders or drives to watch; empty = every fixed local drive.
@@ -94,6 +95,7 @@ pub struct MonitorOptions {
 impl Default for MonitorOptions {
     fn default() -> Self {
         MonitorOptions {
+            activity: None,
             files: true,
             file_roots: Vec::new(),
             exclude: Vec::new(),
@@ -162,6 +164,7 @@ pub(crate) struct Shared {
     dropped: AtomicU64,
     /// When executable files were last written.
     pub(crate) activity: Activity,
+    activity_files: std::sync::OnceLock<crate::activity::Tap>,
     /// Watched folders and, for each, why it is not watched ("" when it is).
     pub(crate) files: Mutex<Vec<(String, String)>>,
     /// File watcher threads still opening their folders.
@@ -320,6 +323,7 @@ pub struct Monitor {
     threads: Vec<JoinHandle<()>>,
     /// Names the program behind each change.
     tracer: Option<Arc<etw::Tracer>>,
+    pub activity: Option<crate::activity::Worker>,
     network: Option<Arc<crate::netwatch::NetWatch>>,
     /// The processes started while watching
     procs: Arc<crate::proclog::ProcLog>,
@@ -353,9 +357,20 @@ impl Monitor {
         let traced_procs = crate::proclog::ProcLog::new(crate::proclog::Source::Trace);
         let (loads, reads, scripts) = (crate::loads::LoadLog::new(), o.reads.then(crate::reads::ReadLog::new), crate::scripts::ScriptLog::new());
         let (notice_tx, notice_rx) = unbounded();
+        let activity = o.activity.clone().map(|mut c| {
+            c.files = o.files;
+            c.network = o.network;
+            crate::activity::Feed::new(c)
+        });
+        if let Some(feed) = &activity {
+            let _ = shared.activity_files.set(feed.tap());
+        }
         let tracer = if o.programs {
             let to = etw::TraceOptions {
-                changes: true,
+                // A network-only watch has no changes to attribute. Avoid queuing
+                // every file and registry write ahead of its socket events.
+                changes: o.files || o.registry || o.system,
+                activity: activity.as_ref().map(|a| a.tap()),
                 identifier_reads: o.reads && o.registry,
                 network: o.network,
                 procs: Some(traced_procs.clone()),
@@ -397,7 +412,9 @@ impl Monitor {
         let files = if o.files {
             let roots = if o.file_roots.is_empty() { files::fixed_drives() } else { files::normalize_roots(&o.file_roots) };
             // DeltaScope's own copies of files and logs are not changes to report
-            let own = [crate::vault::dir(), crate::settings::data_dir().join("Background log")].map(|d| d.to_string_lossy().to_string());
+            let own = [crate::vault::dir(), crate::settings::data_dir().join("Background log")].into_iter()
+                .chain(crate::capture::capture_folder())
+                .map(|d| d.to_string_lossy().to_string()).collect::<Vec<_>>();
             let exclude: Vec<String> =
                 o.exclude.iter().chain(own.iter()).map(|e| files::normalize_dir(e)).filter(|e| !e.is_empty()).collect();
             Some(files::start(roots, exclude, sink.clone(), &mut threads))
@@ -446,6 +463,7 @@ impl Monitor {
             (true, Some(n)) => Some(n),
             (true, None) => {
                 let n = crate::netwatch::NetWatch::new(crate::netwatch::Source::Polling);
+                n.set_activity(activity.as_ref().map(|a| a.tap()));
                 match crate::netwatch::start_polling(n.clone(), stop_rx.clone()) {
                     Ok(h) => {
                         threads.push(h);
@@ -468,6 +486,7 @@ impl Monitor {
         };
 
         Monitor {
+            activity: activity.map(|a| a.start(tracer.clone())),
             events: out_rx,
             shared,
             options: o,
@@ -615,6 +634,7 @@ impl Monitor {
         if self.stop_tx.is_none() {
             return;
         }
+        if let Some(a) = &self.activity { a.freeze(); }
         self.shared.stop.store(true, Relaxed);
         for p in &self.progress {
             p.cancel.store(true, Relaxed);
@@ -637,6 +657,12 @@ impl Monitor {
         }
         if let Some(v) = self.shared.vault.get() {
             v.stop();
+        }
+        if let Some(a) = &mut self.activity {
+            if let Some(t) = &self.tracer {
+                t.stop_events();
+            }
+            a.stop();
         }
         if let Some(t) = &self.tracer {
             t.stop();
@@ -877,6 +903,18 @@ impl Router {
                 attribute(t, &mut ev);
             }
             self.note_copy(&mut ev);
+            if let Some(tap) = self.shared.activity_files.get().filter(|tap| tap.files && ev.change.category == "files") {
+                if let Some(line) = ev.change.program() {
+                    let mut writers = etw::programs(line);
+                    if let Some((_, Some(pid))) = writers.next() {
+                        if writers.next().is_none() && !line.ends_with(etw::PROBABLY) {
+                            let path = ev.change.path.clone();
+                            let action = format!("{:?}", ev.kind);
+                            tap.send(pid, ev.time, crate::activity::Kind::WatchedFile { path, action }, 0, 0);
+                        }
+                    }
+                }
+            }
             send_capped(&self.out, ev, &self.shared);
         }
     }

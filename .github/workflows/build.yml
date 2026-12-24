@@ -85,6 +85,8 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           $files = "$env:OUT/DeltaScope.exe", "$env:OUT/DeltaScope-cli.exe", 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'assets/loldrivers-LICENSE.txt'
           Copy-Item $files -Destination dist
+          New-Item -ItemType Directory -Force dist/docs | Out-Null
+          Copy-Item docs/process-activity.md -Destination dist/docs
 
       - name: Keep the programs
         uses: actions/upload-artifact@v7
@@ -142,7 +144,7 @@ jobs:
         run: |
           for dir in dist/DeltaScope-windows-*; do
             zip="DeltaScope-${TAG#v}-windows-${dir##*-}.zip"
-            (cd "$dir" && zip -9 -X "../../$zip" -- *)
+            (cd "$dir" && zip -9 -X -r "../../$zip" -- *)
           done
           sha256sum DeltaScope-*.zip > SHA256SUMS
           cat SHA256SUMS
