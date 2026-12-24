@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.12.0](https://github.com/moodiness/DeltaScope/compare/v1.11.0...v1.12.0) (2026-12-24)
+
+
+### Features
+
+* **monitor:** track process activity and export targeted packet captures ([#29](https://github.com/moodiness/DeltaScope/issues/29)) ([7cf5fda](https://github.com/moodiness/DeltaScope/commit/7cf5fda87ae742f58ef0d31d20aef0445fb2c0a8))
+
 ## [1.11.0](https://github.com/moodiness/DeltaScope/compare/v1.10.0...v1.11.0) (2026-12-22)
 
 
