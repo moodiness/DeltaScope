@@ -482,7 +482,9 @@ impl Session {
         }
         if let Some(i) = self.at(id.pid, id.created) {
             let old = &mut self.processes[i];
-            if old.id == id || provisional || old.provisional {
+            // A provisional observation before a verified birth cannot belong to
+            // that new instance, even when we missed the old owner's exit.
+            if old.id == id || provisional {
                 if !provisional {
                     old.id = id;
                     old.provisional = false;

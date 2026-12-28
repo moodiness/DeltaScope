@@ -5,7 +5,7 @@ use std::mem::size_of;
 use std::thread::JoinHandle;
 use std::time::Duration;
 use windows_sys::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
-use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::{Memory::*, ProcessStatus::*, Threading::*, WindowsProgramming::SYSTEM_PROCESS_INFORMATION};
 
 pub struct Worker {
@@ -38,6 +38,18 @@ struct Open {
     issue: Option<String>,
     last: u64,
 }
+
+#[derive(Debug, PartialEq, Eq)]
+enum Retired {
+    Exited(u64),
+    LostIdentity,
+}
+
+struct Reading {
+    sample: Sample,
+    regions: Option<Result<Inventory, String>>,
+}
+
 fn times(h: &win::Handle) -> Option<(u64, u64)> {
     let [mut start, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
     (unsafe { GetProcessTimes(h.0, &mut start, &mut end, &mut kernel, &mut user) } != 0)
@@ -53,7 +65,7 @@ impl Open {
         let mut path = name;
         let mut created = utc;
         if handle.is_valid() {
-            if let Some((t, _)) = times(&handle) {
+            if let Some((t, _)) = times(&handle).filter(|(t, _)| *t != 0) {
                 created = t;
             } else {
                 issue = Some("Process creation time unavailable".into());
@@ -66,16 +78,42 @@ impl Open {
         } else {
             issue = Some(format!("OpenProcess failed ({}) • identity provisional, counters unavailable", win::last_error()));
         }
-        Self { handle, id: Id { pid, created }, path, issue, last: 0 }
-    }
-    fn closed(&self) -> bool {
-        self.handle.is_valid() && unsafe { WaitForSingleObject(self.handle.0, 0) } == WAIT_OBJECT_0
-    }
-    fn read(&self, ms: u64, utc: u64, extra: Option<&(u32, u64)>) -> Sample {
-        let mut s = Sample { ms, utc, threads: extra.map(|v| v.0), virtual_size: extra.map(|v| v.1), ..Default::default() };
-        if !self.handle.is_valid() {
-            return s;
+        let mut h = Self { handle, id: Id { pid, created }, path, issue, last: 0 };
+        if h.handle.is_valid() && !h.owns_handle() {
+            h.handle.0 = std::ptr::null_mut();
+            h.id.created = utc;
+            h.path.clear();
+            h.issue = Some("Process handle changed while opening • identity provisional".into());
         }
+        h
+    }
+
+    fn owns_handle(&self) -> bool {
+        (unsafe { GetProcessId(self.handle.0) } == self.id.pid)
+            && (self.issue.is_some() || times(&self.handle).is_some_and(|(start, _)| start == self.id.created))
+    }
+
+    // A numeric handle can become invalid or get recycled. A failed wait does not
+    // establish liveness, and a signal belongs to us only after checking both keys.
+    fn check(&self) -> Result<(), Retired> {
+        if !self.handle.is_valid() || self.issue.is_some() || unsafe { GetProcessId(self.handle.0) } != self.id.pid {
+            return Err(Retired::LostIdentity);
+        }
+        let wait = unsafe { WaitForSingleObject(self.handle.0, 0) };
+        let Some((created, end)) = times(&self.handle) else { return Err(Retired::LostIdentity) };
+        if created != self.id.created {
+            return Err(Retired::LostIdentity);
+        }
+        match wait {
+            WAIT_TIMEOUT => Ok(()),
+            WAIT_OBJECT_0 => Err(Retired::Exited(end)),
+            _ => Err(Retired::LostIdentity),
+        }
+    }
+
+    fn read(&self, ms: u64, utc: u64, extra: Option<&(u32, u64)>, scan_regions: bool) -> Result<Reading, Retired> {
+        self.check()?;
+        let mut s = Sample { ms, utc, threads: extra.map(|v| v.0), virtual_size: extra.map(|v| v.1), ..Default::default() };
         let h = self.handle.0;
         unsafe {
             let mut m = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
@@ -104,7 +142,18 @@ impl Open {
                 s.handles = Some(count);
             }
         }
-        s
+        let regions = scan_regions.then(|| inventory(self, ms));
+        // A change during the read invalidates the entire set, including the inventory.
+        self.check()?;
+        Ok(Reading { sample: s, regions })
+    }
+}
+impl Drop for Open {
+    fn drop(&mut self) {
+        if self.handle.is_valid() && !self.owns_handle() {
+            // Never CloseHandle on a value that now belongs to another component.
+            self.handle.0 = std::ptr::null_mut();
+        }
     }
 }
 // Follow the system scanner's NtQuerySystemInformation convention. Only the documented
@@ -199,6 +248,33 @@ impl Process {
         self.regions = Some(new);
     }
 }
+impl Session {
+    fn counter_row(&self, id: Id, utc: u64) -> Option<usize> {
+        self.at(id.pid, utc).filter(|&i| self.processes[i].id == id && !self.processes[i].provisional)
+    }
+
+    fn retire_handle(&mut self, id: Id, reason: Retired, ms: u64, utc: u64) {
+        let Some(i) = self.at(id.pid, id.created) else { return };
+        let cap = self.limits().0;
+        let p = &mut self.processes[i];
+        if p.id != id || p.exit.is_some() {
+            return;
+        }
+        match reason {
+            Retired::Exited(end) => {
+                p.exit = Some(if end == 0 { utc } else { end });
+                p.dirty = true;
+            }
+            Retired::LostIdentity => {
+                // Losing a handle says nothing about termination. Break the delta
+                // chain and let the next enumeration open the process afresh.
+                p.issue = Some("Process handle identity lost • counters discarded".into());
+                p.totals.missed += 1;
+                p.sample(Sample { ms, utc, ..Default::default() }, cap);
+            }
+        }
+    }
+}
 impl Feed {
     pub fn start(self, tracer: Option<Arc<crate::etw::Tracer>>) -> Worker {
         let session = self.session.clone();
@@ -271,7 +347,7 @@ impl Feed {
             let period = if config.focus.is_empty() { interval } else { 100 };
             next = ms + period;
             let mut rows = Vec::new();
-            let mut closed = Vec::new();
+            let mut retired = Vec::new();
             if last_scan.is_none_or(|t| ms >= t + interval) {
                 if let Some(t) = last_scan.filter(|t| ms > *t + interval * 2) {
                     self.session.lock().unwrap().gap(t, "Counter sampling delayed".into());
@@ -282,37 +358,48 @@ impl Feed {
                     self.session.lock().unwrap().gap(ms, "Process enumeration failed".into());
                     continue;
                 }
-                let mut seen = std::collections::HashSet::new();
+                let seen = list.iter().map(|r| r.0).collect::<std::collections::HashSet<_>>();
+                handles.retain(|pid, h| {
+                    if h.issue.is_some() {
+                        if seen.contains(pid) {
+                            return true;
+                        }
+                        retired.push((h.id, Retired::Exited(utc)));
+                    } else if let Err(reason) = h.check() {
+                        retired.push((h.id, reason));
+                    } else {
+                        return true;
+                    }
+                    false
+                });
                 for (pid, parent, name) in list {
                     if pid == 0 || pid == std::process::id() {
                         continue;
                     }
-                    seen.insert(pid);
-                    if handles.get(&pid).is_some_and(Open::closed) {
-                        let h = handles.remove(&pid).unwrap();
-                        closed.push((h.id, times(&h.handle).map_or(utc, |t| t.1)));
+                    // Retry a failed reopen at a bounded rate. Keep a single
+                    // provisional row while Windows denies access.
+                    let h = handles
+                        .entry(pid)
+                        .and_modify(|h| {
+                            if h.issue.is_some() && ms.saturating_sub(h.last) >= 5000 {
+                                h.last = ms;
+                                let retry = Open::new(pid, utc, name.clone());
+                                if retry.issue.is_none() {
+                                    *h = retry;
+                                }
+                            }
+                        })
+                        .or_insert_with(|| Open::new(pid, utc, name));
+                    if h.issue.is_some() && h.last == 0 {
+                        h.last = ms;
                     }
-                    let h = handles.entry(pid).or_insert_with(|| Open::new(pid, utc, name));
                     rows.push((h.id, parent, h.path.clone(), h.issue.clone()));
                 }
-                handles.retain(|pid, h| {
-                    let alive = seen.contains(pid) || h.handle.is_valid() && !h.closed();
-                    if !alive {
-                        closed.push((h.id, times(&h.handle).map_or(utc, |t| t.1)));
-                    }
-                    alive
-                });
             }
             let select = {
                 let mut s = self.session.lock().unwrap();
-                for (id, end) in closed {
-                    if let Some(i) = s.at(id.pid, id.created) {
-                        let p = &mut s.processes[i];
-                        if p.exit.is_none() {
-                            p.exit = Some(if end == 0 { utc } else { end });
-                            p.dirty = true;
-                        }
-                    }
+                for (id, reason) in retired.drain(..) {
+                    s.retire_handle(id, reason, ms, utc);
                 }
                 for (id, parent, path, issue) in rows {
                     if let Some(i) = s.ensure(id, parent, path, issue.is_some()) {
@@ -325,7 +412,7 @@ impl Feed {
                 handles
                     .values()
                     .filter_map(|h| {
-                        let i = s.at(h.id.pid, utc)?;
+                        let i = s.counter_row(h.id, utc)?;
                         let p = &s.processes[i];
                         let focus = !config.focus.is_empty() && s.selected(p.id, &config.focus, &[], true);
                         let dt = if focus {
@@ -336,8 +423,7 @@ impl Feed {
                             2000
                         };
                         (h.last == 0 || ms >= h.last + dt).then_some((
-                            h.id.pid,
-                            i,
+                            h.id,
                             config.regions && (config.focus.is_empty() || focus) && p.regions.as_ref().is_none_or(|r| ms >= r.ms + 1000),
                         ))
                     })
@@ -347,27 +433,34 @@ impl Feed {
                 continue;
             }
             let extra = sizes(&mut buf);
-            let mut region_ids = select.iter().filter(|x| x.2).map(|x| x.0).collect::<Vec<_>>();
+            let mut region_ids = select.iter().filter(|x| x.1).map(|x| x.0.pid).collect::<Vec<_>>();
             region_ids.sort_unstable();
             let region = region_ids.iter().find(|&&id| id > region_cursor).or(region_ids.first()).copied();
             let mut samples = Vec::with_capacity(select.len());
-            for (pid, i, _) in select {
+            for (id, _) in select {
+                let pid = id.pid;
                 let Some(h) = handles.get_mut(&pid) else { continue };
-                if h.closed() {
-                    continue;
-                }
                 h.last = ms;
-                let sample = h.read(ms, utc, extra.get(&pid));
-                let inv = (Some(pid) == region).then(|| {
+                let scan = Some(pid) == region;
+                if scan {
                     region_cursor = pid;
-                    inventory(h, ms)
-                });
-                samples.push((i, sample, inv));
+                }
+                match h.read(ms, utc, extra.get(&pid), scan) {
+                    Ok(reading) => samples.push((id, reading)),
+                    Err(reason) => {
+                        handles.remove(&pid);
+                        retired.push((id, reason));
+                    }
+                }
             }
             let mut s = self.session.lock().unwrap();
+            for (id, reason) in retired {
+                s.retire_handle(id, reason, ms, utc);
+            }
             let (cap, events) = s.limits();
             let mut region_count: usize = s.processes.iter().filter_map(|p| p.regions.as_ref()).map(|r| r.regions.len()).sum();
-            for (i, mut sample, inv) in samples {
+            for (id, Reading { mut sample, regions: inv }) in samples {
+                let Some(i) = s.counter_row(id, utc) else { continue };
                 let p = &mut s.processes[i];
                 if sample.mem.is_none() || sample.io.is_none() {
                     p.issue.get_or_insert_with(|| "Memory or generic I/O counter unavailable".into());
@@ -394,6 +487,81 @@ impl Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counters_do_not_follow_a_reassigned_handle() {
+        let utc = win::filetime_now();
+        let mut h = Open::new(std::process::id(), utc, String::new());
+        assert!(h.issue.is_none());
+        let real = h.id;
+        let reading = h.read(1, utc, None, false).unwrap();
+        assert!(reading.sample.mem.is_some() && reading.sample.io.is_some());
+        // A live handle, but no longer the process for which it was cached.
+        h.id.pid += 1;
+        assert!(matches!(h.read(10, utc, Some(&(8, 4096)), true), Err(Retired::LostIdentity)));
+        h.id = real;
+        h.id.created += 1;
+        assert!(matches!(h.read(20, utc, None, false), Err(Retired::LostIdentity)));
+        h.id = real;
+    }
+
+    #[test]
+    fn retiring_a_stale_entry_leaves_the_new_owners_handle_open() {
+        let pid = std::process::id();
+        let mut h = Open::new(pid, win::filetime_now(), String::new());
+        assert!(h.issue.is_none());
+        let raw = h.handle.0;
+        h.id.pid += 1;
+        drop(h);
+        assert_eq!(unsafe { GetProcessId(raw) }, pid);
+        drop(win::Handle(raw));
+    }
+
+    #[test]
+    fn identity_loss_breaks_deltas_without_claiming_exit() {
+        let mut s = Session::default();
+        let id = Id { pid: 42, created: 1 };
+        let i = s.ensure(id, 0, "test.exe".into(), false).unwrap();
+        let reading = |ms, n| Sample {
+            ms,
+            utc: ms * 10000,
+            mem: Some(Memory { private: n, ..Default::default() }),
+            io: Some(Io { read: n, ..Default::default() }),
+            ..Default::default()
+        };
+        s.processes[i].sample(reading(10, 100), 100);
+        s.retire_handle(id, Retired::LostIdentity, 20, 200000);
+        assert_eq!(s.processes[i].exit, None);
+        assert!(s.processes[i].current().is_none());
+        assert_eq!(s.processes[i].totals.missed, 1);
+        assert_eq!(s.processes[i].totals.peak_private, Some(100));
+        assert_eq!(s.ensure(id, 0, "test.exe".into(), false), Some(i));
+        let p = &mut s.processes[i];
+        p.sample(reading(30, 200), 100);
+        assert!(p.samples[2].private_delta.is_none() && p.samples[2].io_delta.is_none());
+        p.sample(reading(40, 250), 100);
+        assert_eq!(p.samples[3].private_delta, Some(50));
+        assert_eq!(p.samples[3].io_delta.as_ref().unwrap().read, 50);
+    }
+
+    #[test]
+    fn stale_counter_and_exit_cannot_land_on_new_pid_owner() {
+        let mut s = Session::default();
+        let old = Id { pid: 42, created: 1 };
+        let new = Id { pid: 42, created: 200000 };
+        let first = s.ensure(old, 0, "first.exe".into(), false).unwrap();
+        assert_eq!(s.counter_row(old, 100000), Some(first));
+        let second = s.ensure(new, 0, "second.exe".into(), false).unwrap();
+        assert_eq!(s.counter_row(old, 300000), None);
+        assert_eq!(s.counter_row(new, 300000), Some(second));
+        s.retire_handle(old, Retired::Exited(300000), 30, 300000);
+        assert!(s.processes[second].exit.is_none());
+        assert_eq!(s.processes[first].exit, Some(new.created - 1));
+        let provisional = Id { pid: 77, created: 100000 };
+        s.ensure(provisional, 0, String::new(), true);
+        assert_eq!(s.counter_row(provisional, 300000), None);
+    }
+
     #[test]
     #[ignore = "Explicit Windows check of the test process's own counters and region metadata"]
     fn own_region_inventory() {
@@ -401,7 +569,7 @@ mod tests {
         let process = Open::new(pid, win::filetime_now(), String::new());
         assert!(process.issue.is_none());
         let info = sizes(&mut vec![0; 131072]);
-        let sample = process.read(10, win::filetime_now(), info.get(&pid));
+        let sample = process.read(10, win::filetime_now(), info.get(&pid), false).unwrap().sample;
         let mem = sample.mem.unwrap();
         assert!(
             mem.private > 0

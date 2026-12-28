@@ -279,10 +279,22 @@ fn local_http_activity() {
     let start = Instant::now();
     while jobs.len() < 2 && start.elapsed() < Duration::from_secs(8) {
         if let Ok((mut client, _)) = server.accept() {
-            jobs.push(std::thread::spawn(move||{
-                let mut request=[0;512];let n=client.read(&mut request).unwrap();assert!(request[..n].starts_with(b"GET "));
-                client.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 31457280\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n").unwrap();
-                for _ in 0..480{client.write_all(&[0x41;65536]).unwrap();std::thread::sleep(Duration::from_millis(1));}
+            jobs.push(std::thread::spawn(move || {
+                // Windows can carry the listener's nonblocking mode over to the accepted socket.
+                client.set_nonblocking(false).unwrap();
+                let timeout = Some(Duration::from_secs(8));
+                client.set_read_timeout(timeout).unwrap();
+                client.set_write_timeout(timeout).unwrap();
+                let mut request = [0; 512];
+                let n = client.read(&mut request).unwrap();
+                assert!(request[..n].starts_with(b"GET "));
+                let header =
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 31457280\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n";
+                client.write_all(header).unwrap();
+                for _ in 0..480 {
+                    client.write_all(&[0x41; 65536]).unwrap();
+                    std::thread::sleep(Duration::from_millis(1));
+                }
             }));
         } else {
             std::thread::sleep(Duration::from_millis(5));
@@ -295,7 +307,22 @@ fn local_http_activity() {
     for (_, _, c) in &mut children {
         assert!(c.wait().unwrap().success());
     }
-    std::thread::sleep(Duration::from_millis(1800));
+    // Both clients have exited, but the ETW consumer and the metadata worker
+    // can still be catching up. Keep the volume and lifetime assertions below.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        let ready = {
+            let r = capture.report.lock().unwrap();
+            r.flows.len() == 2 && r.flows.iter().all(|f| f.received >= 30 * MIB && f.sent > 0)
+        };
+        if ready {
+            let s = shared.lock().unwrap();
+            if children.iter().all(|(_, pid, _)| s.processes.iter().any(|p| p.id.pid == *pid && p.exit.is_some())) {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     capture.join();
     m.stop();
     let report = capture.report.lock().unwrap();
@@ -398,6 +425,19 @@ fn local_https() {
     println!("HTTPS: {} B incoming, {} B outgoing, {} samples", p.totals.received, p.totals.sent, p.samples.len());
     assert!(p.totals.received >= MIB);
 }
+#[test]
+fn earlier_provisional_activity_cannot_follow_a_reused_pid() {
+    let mut s = session();
+    s.ingest(63, event(40, rx(), 567));
+    let id = Id { pid: 63, created: 500000 };
+    let i = s.ensure(id, 42, "new.exe".into(), false).unwrap();
+    s.processes[i].sample(sample(60, 300), 100);
+    let old = &s.processes[s.at(63, 400000).unwrap()];
+    assert!(old.provisional && old.samples.is_empty());
+    assert_eq!(old.totals.received, 567);
+    assert_eq!(s.get(id).unwrap().totals.received, 0);
+}
+
 #[test]
 fn provisional_network_row_is_reconciled_with_earlier_creation() {
     let mut s = session();
