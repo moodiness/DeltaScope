@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.12.1](https://github.com/moodiness/DeltaScope/compare/v1.12.0...v1.12.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* **monitor:** prevent process counters from crossing process lifetimes ([#31](https://github.com/moodiness/DeltaScope/issues/31)) ([6d96fb2](https://github.com/moodiness/DeltaScope/commit/6d96fb2d19cce7b61b641b85d8cc0958c2495ad1))
+
 ## [1.12.0](https://github.com/moodiness/DeltaScope/compare/v1.11.0...v1.12.0) (2026-12-24)
 
 
