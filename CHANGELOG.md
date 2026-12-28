@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.13.0](https://github.com/moodiness/DeltaScope/compare/v1.12.1...v1.13.0) (2026-12-28)
+
+
+### Features
+
+* **identity:** expand the Windows inventory and track identifier access by process ([#33](https://github.com/moodiness/DeltaScope/issues/33)) ([5f48759](https://github.com/moodiness/DeltaScope/commit/5f487596ad75ff4e3d577d36a6f545b36535bc14))
+
 ## [1.12.1](https://github.com/moodiness/DeltaScope/compare/v1.12.0...v1.12.1) (2026-12-28)
 
 
