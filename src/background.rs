@@ -796,6 +796,7 @@ pub fn run() -> i32 {
         network: true,
         // Without a program filter: the sensitive files read by programs they do not belong to
         reads: s.live_reads,
+        id_alerts: s.id_alerts,
         vault: Some(s.vault()),
     };
 

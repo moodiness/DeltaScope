@@ -337,7 +337,118 @@ impl Search<'_> {
 // Offline files and cloud placeholders must not trigger a download.
 const SKIP: u32 = FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE | 0x0004_0000 | 0x0040_0000;
 
+// Only the documented local installation slot. No session data, cookies,
+// encrypted state or alternate profiles. Reject general Base64 payloads.
+fn installation_uuid(value: &str) -> Option<String> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Security::Cryptography::{CryptStringToBinaryW, CRYPT_STRING_BASE64};
+    let value = value.trim();
+    if value.len() != 48 || !value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')) {
+        return None;
+    }
+    let mut bytes = [0; 36];
+    let mut n = bytes.len() as u32;
+    if unsafe {
+        CryptStringToBinaryW(
+            win::wide(value).as_ptr(),
+            48,
+            CRYPT_STRING_BASE64,
+            bytes.as_mut_ptr(),
+            &mut n,
+            null_mut(),
+            null_mut(),
+        )
+    } == 0
+        || n != 36
+        || bytes[14] != b'4'
+        || !matches!(bytes[19].to_ascii_lowercase(), b'8' | b'9' | b'a' | b'b')
+    {
+        return None;
+    }
+    let id = String::from_utf8(bytes.to_vec()).ok()?;
+    super::guid_shape(&id).then_some(id)
+}
+
+fn local_user_id(text: &str) -> Option<String> {
+    // Unknown JSON fields are skipped during deserialization.
+    #[derive(serde::Deserialize)]
+    struct Installation {
+        #[serde(rename = "userID")]
+        id: Option<String>,
+    }
+    let parsed: Installation = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    parsed
+        .id
+        .filter(|s| apps::looks_like_id(s) && (super::guid_shape(s) || matches!(s.len(), 32 | 64)))
+}
+
+fn local_ids(out: &mut Vec<SysItem>) {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    for (root, relative, label, limit) in [
+        ("APPDATA", r"Claude\ant-did", super::signals::DESKTOP_ID, 128),
+        ("USERPROFILE", ".claude.json", super::signals::CLI_ID, MAX_FILE),
+    ] {
+        let Some(base) = std::env::var_os(root).map(PathBuf::from) else {
+            continue;
+        };
+        let path = base.join(relative);
+        let Some(drive) = path
+            .to_str()
+            .and_then(|s| s.get(..3))
+            .filter(|s| s.ends_with(":\\") && s.is_ascii())
+        else {
+            continue;
+        };
+        if unsafe { GetDriveTypeW(win::wide(drive).as_ptr()) } != DRIVE_FIXED {
+            continue;
+        }
+        let read = || -> std::io::Result<String> {
+            for dir in path.ancestors().skip(1).take_while(|d| d.parent().is_some()) {
+                if fs::symlink_metadata(dir)?.file_attributes() & SKIP != 0 {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+            }
+            let m = fs::symlink_metadata(&path)?;
+            if !m.is_file() || m.file_attributes() & SKIP != 0 || m.len() > limit {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            let mut s = String::new();
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&path)?
+                .take(limit + 1)
+                .read_to_string(&mut s)?;
+            if s.len() as u64 > limit {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            Ok(s)
+        };
+        let value = match read() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => None,
+            Ok(s) if label == super::signals::DESKTOP_ID => installation_uuid(&s),
+            Ok(s) => local_user_id(&s),
+        };
+        let mut row = item(
+            "Applications",
+            label,
+            "",
+            value.as_deref().unwrap_or(super::UNREADABLE),
+            &path.to_string_lossy(),
+            APP,
+            "Local installation candidate only. Does not identify an account, an attestation, a session or what the service received.",
+        );
+        row.set("Evidence", "Candidate");
+        out.push(row);
+    }
+}
+
 pub(super) fn collect(out: &mut Vec<SysItem>, p: &ScanProgress) {
+    if !p.cancelled() {
+        local_ids(out);
+    }
     let mut roots = Vec::new();
     for var in ["APPDATA", "LOCALAPPDATA", "ProgramData"] {
         if let Some(path) = std::env::var_os(var) {
@@ -355,6 +466,23 @@ pub(super) fn collect(out: &mut Vec<SysItem>, p: &ScanProgress) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installation_slots_reject_unrelated_data() {
+        assert!(installation_uuid("access_token").is_none());
+        assert_eq!(
+            installation_uuid("MTIzNDU2NzgtMTIzNC00NTY3LTgxMjMtMTIzNDU2Nzg5MDEy").as_deref(),
+            Some("12345678-1234-4567-8123-123456789012")
+        );
+        assert!(local_user_id(r#"{"login":{"userID":"1234567890abcdef1234567890abcdef"}}"#).is_none());
+        assert!(local_user_id(r#"{"userID":"somebody@example.test"}"#).is_none());
+        assert_eq!(
+            local_user_id(r#"{"userID":"1234567890abcdef1234567890abcdef","other":"ignored"}"#)
+                .unwrap()
+                .len(),
+            32
+        );
+    }
     #[test]
     fn settings_walk_filters_and_deduplicates() {
         let dir = std::env::temp_dir().join(format!("DeltaScope-settings-{}-{}", std::process::id(), win::filetime_now()));

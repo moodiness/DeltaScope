@@ -537,7 +537,16 @@ struct DirectoryEntry {
 /// The names of the shadow copy devices ("HarddiskVolumeShadowCopy3"), sorted: one per shadow
 /// copy. None when the object directory of the devices cannot be listed.
 fn shadow_devices() -> Option<Vec<String>> {
-    devices("HarddiskVolumeShadowCopy")
+    let mut names = devices("HarddiskVolumeShadowCopy")?;
+    names.retain(|name| numbered_shadow_device(name));
+    Some(names)
+}
+
+fn numbered_shadow_device(name: &str) -> bool {
+    // Some Windows builds also expose HarddiskVolumeShadowCopy{GUID}
+    // alongside the numbered DeviceObject returned by Win32_ShadowCopy.
+    name.strip_prefix("HarddiskVolumeShadowCopy")
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The names of the devices that start with `prefix`, sorted.
@@ -2056,6 +2065,16 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn shadow_device_aliases_do_not_count_as_extra_snapshots() {
+        assert!(super::numbered_shadow_device("HarddiskVolumeShadowCopy217"));
+        assert!(!super::numbered_shadow_device(
+            "HarddiskVolumeShadowCopy{00000000-0000-0000-0000-000000000001}"
+        ));
+        assert!(!super::numbered_shadow_device("HarddiskVolumeShadowCopy"));
+        assert!(!super::numbered_shadow_device("HarddiskVolumeShadowCopy7extra"));
     }
 
     #[test]

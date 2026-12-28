@@ -35,6 +35,8 @@ pub struct Config {
     pub transfer: u64,
     pub growth: u64,
     pub max_write_percent: u64,
+    pub identifiers: bool,
+    pub id_window_ms: u64,
     pub files: bool,
     pub network: bool,
 }
@@ -47,6 +49,8 @@ impl Default for Config {
             transfer: 5 * MIB,
             growth: 4 * MIB,
             max_write_percent: 10,
+            identifiers: false,
+            id_window_ms: 5000,
             files: true,
             network: true,
         }
@@ -154,6 +158,7 @@ pub enum Kind {
     Exit,
     Child(Id),
     Module(String),
+    Identifier(crate::id_access::Access),
     Thread {
         peer: u32,
         incoming: bool,
@@ -208,6 +213,7 @@ impl Event {
             Rename(p) => format!("Renamed {p}"),
             WatchedFile { path, action } => format!("Live file change • {action} {path}"),
             Module(p) => format!("Loaded {p}"),
+            Identifier(a) => format!("{} • {} • {} confidence", a.label, a.description(), a.confidence()),
             Child(id) => format!("Started child PID {}", id.pid),
             Thread { peer, incoming } => format!("Thread {} PID {peer}", if *incoming { "from" } else { "in" }),
             Packets { flow, unique, .. } => {
@@ -288,6 +294,10 @@ pub struct Inventory {
 }
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Totals {
+    #[serde(default)]
+    pub identifier_events: u64,
+    #[serde(default)]
+    pub identifier_denied: u64,
     #[serde(default)]
     pub frames: u64,
     pub received: u64,

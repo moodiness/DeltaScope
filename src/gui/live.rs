@@ -47,6 +47,8 @@ pub struct LiveTab {
     network: bool,
     /// Follow the files read (the program filter's programs, and sensitive files)
     reads: bool,
+    id_alerts: crate::id_access::Alerts,
+    id_banner: Option<(String, Instant)>,
     /// The program filter given to the monitor for the files read
     read_programs: Option<String>,
     /// The changes, or the network activity per program
@@ -97,6 +99,8 @@ impl LiveTab {
             system: s.live_system,
             network: s.live_network,
             reads: s.live_reads,
+            id_alerts: s.id_alerts,
+            id_banner: None,
             read_programs: None,
             view: LiveView::Changes,
             net: Default::default(),
@@ -193,6 +197,7 @@ impl LiveTab {
             programs: true,
             network: self.network,
             reads: self.reads,
+            id_alerts: self.id_alerts,
             vault: Some(crate::vault::VaultOptions {
                 added: self.vault,
                 patterns: self.vault_patterns.clone(),
@@ -204,6 +209,7 @@ impl LiveTab {
     }
 
     fn attach(&mut self, monitor: Monitor) {
+        self.id_banner = None;
         self.monitor = Some(monitor);
         self.activity.attach(self.monitor.as_ref().and_then(|m| m.activity.as_ref()).map(|a| a.session.clone()));
         self.period = None;
@@ -277,6 +283,12 @@ impl LiveTab {
         }
         let needle = self.filters.search.to_lowercase();
         for ev in m.events().try_iter().take(100_000) {
+            if ev.change.category == "idaccess"
+                && ev.change.reason.contains("Identifier access alert")
+                && self.filters.programs().matches(&ev.change)
+            {
+                self.id_banner = Some((format!("ID alert • {} • {}", ev.change.path, ev.change.summary), Instant::now()));
+            }
             self.counts.add(&ev.change);
             let i = self.events.len();
             let keep = self.period.is_none_or(|(a, b)| (a..=b).contains(&ev.time)) && !self.paused && !self.dirty && self.filters.matches(&ev.change, &needle);
@@ -405,7 +417,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let l = &mut app.live;
 
     // Controls
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if l.running() {
             let b = egui::Button::new(RichText::new("■  Stop").size(15.0).color(Color32::WHITE)).fill(Color32::from_rgb(200, 60, 60));
             if ui.add(b).clicked() {
@@ -425,11 +437,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 "Which programs connect to which hosts. As administrator: every packet counted, and the names each program looks up. Otherwise: the connections, read every 2 seconds.",
             );
             ui.checkbox(&mut l.reads, "File and ID reads").on_hover_text(
-                "As administrator, with Registry on, Identifier access shows successful registry queries for known IDs and possible app IDs. Also follows every file the programs of the program filter read, and the sensitive files (saved passwords and cookies, password vaults, registry hives, SSH and private keys, mailboxes) any program reads. A sensitive file read by a program it does not belong to is a point of interest. It makes the event trace busier.",
+                "As administrator, with Registry on, Identifier access shows registry results, possible identifier files and supported local WMI requests. Cached data and direct API calls can be invisible. Also follows every file the programs of the program filter read, and the sensitive files (saved passwords and cookies, password vaults, registry hives, SSH and private keys, mailboxes) any program reads. A sensitive file read by a program it does not belong to is a point of interest. It makes the event trace busier.",
             );
         });
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.add_enabled_ui(!l.running() && l.files, |ui| {
             ui.checkbox(&mut l.vault, "Keep copies of new files").on_hover_text(
                 "Each new file (not noise), and each new program or script anywhere, is copied as soon as nothing writes to it any more: if a program deletes it, it can be brought back. Copies are kept 7 days, 2 GB at most, files over 256 MB are skipped. They end in .kept, so they cannot run by mistake.",
@@ -440,12 +452,29 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 l.patterns_dialog = Some(l.vault_patterns.join("\r\n"));
             }
         });
+        if l.registry && l.reads {
+            use crate::id_access::Alerts;
+            ui.add_enabled_ui(!l.running(), |ui| {
+                ui.menu_button(format!("ID alerts • {}", l.id_alerts.option()), |ui| {
+                    ui.selectable_value(&mut l.id_alerts, Alerts::Off, "Log only");
+                    ui.selectable_value(&mut l.id_alerts, Alerts::Denied, "Access denied");
+                    ui.selectable_value(&mut l.id_alerts, Alerts::All, "All observations");
+                    ui.weak("One alert per process and outcome each minute. Events remain in the log.");
+                });
+            });
+        }
         if ui.button("Open the kept copies").clicked() {
             let d = crate::vault::dir();
             let _ = std::fs::create_dir_all(&d);
             let _ = open_file(&d.to_string_lossy());
         }
     });
+    if let Some((message, started)) = &l.id_banner {
+        if let Some(delay) = Duration::from_secs(8).checked_sub(started.elapsed()) {
+            ui.colored_label(ui.visuals().warn_fg_color, message);
+            ui.ctx().request_repaint_after(delay);
+        }
+    }
     ui.horizontal_wrapped(|ui| {
         let running = l.running();
         if l.finishing.is_some() {
@@ -855,6 +884,7 @@ fn finish(app: &mut App, msg: Option<Result<String, String>>) {
     s.live_system = l.system;
     s.live_network = l.network;
     s.live_reads = l.reads;
+    s.id_alerts = l.id_alerts;
     s.vault_added = l.vault;
     if s.vault_patterns != l.vault_patterns {
         s.vault_patterns = l.vault_patterns.clone();

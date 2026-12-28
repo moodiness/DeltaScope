@@ -8,6 +8,7 @@ mod firmware;
 mod hardware;
 mod nvidia;
 mod settings;
+mod signals;
 mod tpm;
 
 use crate::model::{RegKeyRecord, ScanProgress, SnapshotHeader, SysItem, SEP, UNREADABLE};
@@ -15,6 +16,7 @@ use crate::win::{self, RegKey};
 use windows_sys::Win32::NetworkManagement::NetManagement::{NetFreeAadJoinInformation, NetGetAadJoinInformation};
 
 pub use apps::application_ids;
+pub(crate) use signals::session_context;
 
 const INSTALL: &str = "Windows installation. A clean install can replace it. Restoring an image can preserve it.";
 const USER: &str = "User profile. A new profile can replace it. Signing in or restoring settings can bring it back.";
@@ -46,11 +48,24 @@ const EK_SOURCE: &str = "TPM EK certificate source";
 const EK_ISSUER: &str = "TPM EK certificate issuer";
 const EK_SERIAL: &str = "TPM EK certificate serial number";
 const EK_THUMBPRINT: &str = "TPM EK certificate thumbprint";
-const REVISION: u32 = 4;
-const V4_FIELDS: &[&str] = &[BOARD_SKU, NVIDIA_UUID, GATEWAY, ARP_ENTRY, EK_HASH, EK_SOURCE, EK_ISSUER, EK_SERIAL, EK_THUMBPRINT];
+const REVISION: u32 = 5;
+const V4_FIELDS: &[&str] = &[
+    BOARD_SKU,
+    NVIDIA_UUID,
+    GATEWAY,
+    ARP_ENTRY,
+    EK_HASH,
+    EK_SOURCE,
+    EK_ISSUER,
+    EK_SERIAL,
+    EK_THUMBPRINT,
+];
 
 // History can be asked about a slot by name alone, before it has seen a row.
 pub(crate) fn introduced(label: &str) -> Option<u32> {
+    if signals::introduced(label) {
+        return Some(5);
+    }
     if V4_FIELDS.iter().any(|field| label.eq_ignore_ascii_case(field)) {
         return Some(4);
     }
@@ -331,8 +346,23 @@ fn control_set(path: &str) -> std::borrow::Cow<'_, str> {
     path.into()
 }
 
+fn fields() -> impl Iterator<Item = &'static Field> {
+    FIELDS.iter().chain(signals::REGISTRY)
+}
+
+/// Search only the fixed catalog names when the inventory is masked.
+pub(crate) fn matches_alias(label: &str, search: &str) -> bool {
+    match (label, search) {
+        (signals::DESKTOP_ID, "ant-did")
+        | (signals::CLI_ID, "userid")
+        | ("TPM EK public key", "ekpub" | "pcp_ekpub")
+        | ("TPM SRK public key", "srkpub" | "pcp_srkpub") => true,
+        _ => fields().any(|f| f.label == label && f.name.eq_ignore_ascii_case(search)),
+    }
+}
+
 fn matching_field(key: &str, name: &str) -> Option<&'static Field> {
-    FIELDS.iter().find(|f| f.name.eq_ignore_ascii_case(name) && f.key.eq_ignore_ascii_case(key))
+    fields().find(|f| f.name.eq_ignore_ascii_case(name) && f.key.eq_ignore_ascii_case(key))
 }
 
 // A general registry comparison can also contain loaded hives under HKU.
@@ -377,6 +407,47 @@ pub fn registry_label(path: &str, name: &str) -> Option<&'static str> {
     apps::registry_label(&key, name).map(|_| "Possible application ID")
 }
 
+/// ETW sometimes gives a value name with no resolvable key. Never treat a
+/// name alone as an exact match, or use these hints for writer attribution.
+pub(crate) fn registry_hint(name: &str) -> Option<&'static str> {
+    [
+        "MachineGuid",
+        "MachineId",
+        "HwProfileGuid",
+        "ProductId",
+        "InstallDate",
+        "InstallTime",
+        "BootId",
+        "SusClientId",
+        "ComputerHardwareId",
+        "ComputerHardwareIds",
+        "PrimaryWebAccountId",
+        "Dhcpv6DUID",
+    ]
+    .into_iter()
+    .find(|v| v.eq_ignore_ascii_case(name))
+}
+
+/// A denied open says nothing about which of the key's values was sought.
+pub(crate) fn key_label(path: &str) -> Option<&'static str> {
+    let path = label_key(path);
+    if path.eq_ignore_ascii_case(CURRENT) {
+        return Some("Windows installation key");
+    }
+    if below(&path, PROFILE) {
+        return Some("Hardware profile key");
+    }
+    if path.eq_ignore_ascii_case(SQM) {
+        return Some("SQM key");
+    }
+    if path.eq_ignore_ascii_case(DEVICE_LID) {
+        return Some("IdentityCRL key");
+    }
+    fields()
+        .any(|f| f.key.eq_ignore_ascii_case(&path))
+        .then_some("Key containing identifier settings")
+}
+
 fn below(key: &str, root: &str) -> bool {
     key.get(..root.len()).is_some_and(|p| p.eq_ignore_ascii_case(root)) && key.as_bytes().get(root.len()) == Some(&b'\\')
 }
@@ -419,7 +490,7 @@ fn gdid_candidate(lid: &str) -> Option<String> {
 }
 
 fn checked_identifier(label: &str, ty: u32, data: &[u8]) -> Option<String> {
-    if ty != win::REG_SZ || data.len() % 2 != 0 || data.len() > 80 {
+    if ty != win::REG_SZ || !data.len().is_multiple_of(2) || data.len() > 80 {
         return None;
     }
     let text = win::utf16_bytes(data);
@@ -435,6 +506,9 @@ fn checked_identifier(label: &str, ty: u32, data: &[u8]) -> Option<String> {
 
 fn registry_item(f: &Field, data: Option<(u32, &[u8])>) -> SysItem {
     let value = match data {
+        Some((t, d)) if matches!(f.name, "InstallDate" | "InstallTime" | "BootId") => {
+            signals::number(f.name, t, d).unwrap_or_else(|| UNREADABLE.into())
+        }
         Some((t, d)) if matches!(f.label, GDID | STORE_ACCOUNT | PRODUCT_CONTENT | AUTOPILOT_TENANT) && !d.is_empty() => {
             checked_identifier(f.label, t, d).unwrap_or_else(|| UNREADABLE.into())
         }
@@ -683,9 +757,10 @@ pub fn system_ids(p: &ScanProgress) -> Vec<SysItem> {
     let pc = extra::computer_name().unwrap_or_else(win::computer_name);
     basic(&mut out, &pc, &win::user_name());
     out[0].set("Inventory revision", REVISION.to_string());
-    for f in FIELDS {
+    for f in fields() {
         out.push(read_field(f));
     }
+    signals::collect(&mut out);
     if let Some(k) = RegKey::open_path(PROFILE) {
         for sub in k.subkeys() {
             if let Some(v) = k.open_sub(&sub).and_then(|s| s.string("HwProfileGuid")) {
@@ -769,7 +844,7 @@ pub fn legacy_registry(out: &mut Vec<SysItem>, keys: impl Iterator<Item = RegKey
             continue;
         }
         let path = control_set(&k.path);
-        for f in FIELDS.iter().filter(|f| f.key.eq_ignore_ascii_case(&path)) {
+        for f in fields().filter(|f| f.key.eq_ignore_ascii_case(&path)) {
             if let Some(v) = k.values.iter().find(|v| v.name.eq_ignore_ascii_case(f.name)) {
                 let it = registry_item(f, Some((v.vtype, v.data.as_deref().unwrap_or_default())));
                 if matches!(path, std::borrow::Cow::Owned(_)) {
@@ -832,7 +907,7 @@ mod tests {
     fn registry_catalog_has_distinct_slots_and_live_labels() {
         let mut sources = HashSet::new();
         let mut slots = HashSet::new();
-        for field in FIELDS {
+        for field in fields() {
             assert!(win::split_reg_path(field.key).is_some());
             assert!(sources.insert((field.key.to_lowercase(), field.name.to_lowercase())), "{}", field.label);
             assert!(slots.insert((field.scope, field.label)), "{}", field.label);

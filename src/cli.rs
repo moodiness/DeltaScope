@@ -73,6 +73,8 @@ Usage:
                             programs read, and the sensitive files (saved passwords and cookies,
                             password vaults, registry hives, SSH and private keys, mailboxes) any
                             program reads; a summary per program and file is printed at the end
+      --id-alerts <mode>    Mark identifier access as a point of interest (off, denied, all). Needs --reads and Registry
+      --id-window-ms <ms>   Window for outbound activity after an ID query, 1000 to 30000 (default 5000). Needs --reads and --activity
       --include-noise       Also shows noise
       --log <file.csv>      Also writes the events to a CSV file (those the program filters keep)
       --activity <file.dsact>   Live process activity (also .json, .csv or .html). Optional --interval-ms 100|250|500|1000|2000, --regions
@@ -125,6 +127,7 @@ Usage:
       --find <text>         Filter by scope, name or status
       --changes             Only identifiers known to have changed (requires --before)
       --summary             Coverage of the full inventory without individual rows
+      --session-context     Show current display, power and idle time in the console only (identity now)
       --show-values         Reveal values and sources locally in the terminal
       --csv, --json         Save the filtered rows to a file, with values and sources masked
       --export-values       Include private values and sources in these exports
@@ -1355,6 +1358,7 @@ fn identity_cmd(a: &mut Args) -> Result<(), Fail> {
     let json = a.value("--json")?;
     let csv = a.value("--csv")?;
     let summary = a.flag("--summary");
+    let context = a.flag("--session-context");
     let reveal = a.flag("--show-values");
     let export = a.flag("--export-values");
     let changed = a.flag("--changes");
@@ -1377,6 +1381,9 @@ fn identity_cmd(a: &mut Args) -> Result<(), Fail> {
     let before = before.map(|v| resolve_snapshot(&v, &dir)).transpose()?;
     let p = Arc::new(ScanProgress::new());
     let load = |path: &str| with_progress(&p, true, || Inventory::load(path, &p)).map_err(Fail::Error);
+    if context && !file.is_empty() {
+        return Err(Fail::Usage("--session-context requires identity now.".into()));
+    }
     let earlier = before.as_deref().map(load).transpose()?;
     let now = load(&file)?;
     if let Some(path) = save {
@@ -1387,7 +1394,15 @@ fn identity_cmd(a: &mut Args) -> Result<(), Fail> {
         say("Partial inventory from a snapshot without an identity scan. Missing coverage is marked as not recorded.");
     }
     let rows = identity::rows(earlier.as_ref(), &now);
-    let shown: Vec<_> = rows.iter().filter(|r| (!changed || r.state.changed()) && r.matches(&search, reveal)).collect();
+    let shown: Vec<_> = rows
+        .iter()
+        .filter(|r| (!changed || r.state.changed()) && r.matches(&search, reveal))
+        .collect();
+    if context {
+        for line in crate::scan::identity::session_context() {
+            say(&line);
+        }
+    }
     let coverage = identity::Coverage::from_items(&now.items);
     say(&format!("Inventory: {}", coverage.summary()));
     for (reason, count) in &coverage.problems {
@@ -1934,12 +1949,39 @@ fn monitor(a: &mut Args) -> Result<(), Fail> {
     o.system = !a.flag("--no-system");
     o.programs = !a.flag("--no-programs");
     o.reads = a.flag("--reads");
+    if let Some(mode) = a.value("--id-alerts")? {
+        o.id_alerts =
+            crate::id_access::Alerts::parse(&mode).ok_or_else(|| Fail::Usage("Expected --id-alerts off, denied or all.".into()))?;
+        if !o.reads || !o.registry {
+            return Err(Fail::Usage("--id-alerts needs --reads with Registry enabled.".into()));
+        }
+    }
     let activity = a.value("--activity")?;
     o.network = activity.is_some();
     if activity.is_some() {
-        let interval = a.value("--interval-ms")?.unwrap_or_else(|| "500".into()).parse().ok()
-            .filter(|n| crate::activity::INTERVALS.contains(n)).ok_or_else(|| Fail::Usage("Invalid sampling interval".into()))?;
-        o.activity = Some(crate::activity::Config { interval, regions: a.flag("--regions"), ..Default::default() });
+        let interval = a
+            .value("--interval-ms")?
+            .unwrap_or_else(|| "500".into())
+            .parse()
+            .ok()
+            .filter(|n| crate::activity::INTERVALS.contains(n))
+            .ok_or_else(|| Fail::Usage("Invalid sampling interval".into()))?;
+        let mut config = crate::activity::Config {
+            interval,
+            regions: a.flag("--regions"),
+            ..Default::default()
+        };
+        if let Some(ms) = a.value("--id-window-ms")? {
+            if !o.reads || !o.registry {
+                return Err(Fail::Usage("--id-window-ms needs --reads with Registry enabled.".into()));
+            }
+            config.id_window_ms = ms
+                .parse()
+                .ok()
+                .filter(|v| (1000..=30000).contains(v))
+                .ok_or_else(|| Fail::Usage("Expected --id-window-ms between 1000 and 30000.".into()))?;
+        }
+        o.activity = Some(config);
     }
     let programs = ProgramFilter::from_lists(&a.values("--program")?, &a.values("--hide-program")?);
     if !o.programs && !programs.is_empty() {

@@ -249,12 +249,16 @@ from a terminal.
   wrote into memory). Left out: the first thread of a new process, the threads Windows starts that
   way on its own (System, the console's Ctrl+C handlers from csrss.exe), DeltaScope's own, and the
   same two processes again.
-- **Identifier access** in the live monitor reports successful queries for recognized registry
-  values. Enable **Registry** and **File and ID reads** as administrator. Each event names the
-  program and the type of identifier. The value stays out of the event. Repeated queries from the
-  same process for the same label are shown once per minute. Unresolved keys, cached values,
-  firmware queries and other ways of reading an ID may leave no event. A query alone cannot tell
-  you whether the program used the value or sent it anywhere.
+- **Identifier access** in the live monitor shows registry queries, supported local WMI requests
+  and attempts to open or read selected application settings files. Run as administrator and enable **Registry**
+  and **File and ID reads** before starting the program. Each event includes a source, a result
+  and the confidence in the match. A known value name without a resolved key is a weak clue.
+  A denied key open or a list of values does not identify a particular field. The event omits the
+  value, the raw WMI query and file contents. **ID alerts** can flag denials or all observations.
+  Only alerts are throttled, once per process and result each minute. Logging remains bounded.
+  In **Process Activity**, filter by **ID access** and open **Identifiers**. Enable **Network
+  activity** to see subsequent outbound activity for the same instance under **Correlations**.
+  [Reading ID events](docs/process-activity.md#reading-identifier-events) explains the limits.
 - **Files read** ("File and ID reads" in the live monitor, an option off by default, `DeltaScope-cli monitor
   --reads`; as administrator): every file the programs named in the program filter read, and the
   sensitive files any program reads: the passwords, cookies and keys saved by Chrome, Edge, Brave,
@@ -473,6 +477,12 @@ name each time.
 - **Microsoft** also includes the Store's primary web account ID and the tenant ID and domain
   recorded in [Windows Autopilot diagnostics](https://learn.microsoft.com/en-us/autopilot/troubleshooting-faq).
   Those tenant fields can be empty on an unmanaged PC.
+- **Windows** includes installation timestamps in UTC, the Windows prefetch BootId counter,
+  build and update details, language and time zone. BootId can change on startup and is not
+  a unique hardware identifier. **Privacy** and **Network** include local settings for Secure
+  Boot, Remote Desktop, the proxy and time synchronization. Effective policy can differ.
+  **Live context** shows the current session's display count, remote session flag, power
+  status and approximate idle time on request. None of these live readings enter the inventory.
 - **Hardware and network** include selected SMBIOS fields directly from firmware, numeric
   monitor serials and manufacturer codes from EDID, storage adapter serials when available,
   GPT partition type GUIDs, device classes, driver keys, parent instances, bus and location
@@ -484,14 +494,19 @@ name each time.
   compatible NVIDIA driver, DeltaScope reads the **NVIDIA GPU UUID** through the driver's
   NVML library in the Windows system directory. This is the UUID shown by
   [NVIDIA SMI](https://docs.nvidia.com/deploy/nvidia-smi/index.html) with `-L`.
-  The GPU device instance ID remains available independently.
+  The GPU device instance ID remains available independently. Additional fields describe the
+  processor, RAM, GPU driver, firmware, monitor and audio devices, disk capacity and the
+  profile volume. ACPI collection lists table signatures without reading table contents.
 - **TPM** rows in **Hardware** show the SHA-256 hash of the endorsement public key and the
   source, issuer, serial number and thumbprint of the first manufacturer certificate, falling
   back to the first additional certificate. When Windows detects a TPM, DeltaScope runs the
   built-in [Get-TpmEndorsementKeyInfo](https://learn.microsoft.com/en-us/powershell/module/trustedplatformmodule/get-tpmendorsementkeyinfo)
   command in Windows PowerShell with profiles disabled. It requests only public information.
   Windows can expose the hash without a certificate. An absent TPM gives **Not present**,
-  while a blocked query or timeout gives **Unavailable**. DeltaScope does not enable or provision a TPM.
+  while a blocked query or timeout gives **Unavailable**. Where supported, the Windows
+  Platform Crypto Provider supplies the public EK and SRK blobs. The SRK fingerprint uses
+  the exact returned public bytes. DeltaScope does not provision the TPM, open any private
+  key or generate an attestation.
 - **Network** shows configured IPv4 and IPv6 default gateways per adapter. **ARP cache entry**
   shows IPv4 to MAC mappings already cached by Windows, including static broadcast and multicast
   entries. Reveal a row for its interface index, IP address and MAC address. The scan reads up
@@ -503,6 +518,9 @@ name each time.
   `HKCU\Software` and `HKLM\Software` and common application settings files. A recognized name
   such as `InstallId` or `DeviceGuid` with a GUID or hexadecimal value is a **candidate**. It may
   be shared or left behind by removed software. Its presence does not establish tracking.
+  Local candidates also include the installation UUID in Claude Desktop's ant-did file and
+  the top-level userID in Claude Code's configuration, when available in a recognized format.
+  Neither establishes an account identity or the field received by a service.
 - **Coverage** summarizes the full inventory irrespective of the selected filters. A field counts
   once per group. Identical value strings count once even across different groups. A row can hold
   a list or a setting. None of these totals measures the number of unique devices or people.

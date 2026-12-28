@@ -129,6 +129,7 @@ impl Chart {
             let c = match e.kind {
                 Kind::Start { .. } | Kind::Exit => PALETTE[2],
                 Kind::Module(_) => PALETTE[0],
+                Kind::Identifier(_) => Color32::from_rgb(224, 96, 142),
                 Kind::Thread { .. } => Color32::from_rgb(177, 115, 233),
                 Kind::Child(_) => PALETTE[2],
                 _ => continue,

@@ -86,6 +86,22 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui) {
         {
             request = pick("Open an inventory").map(|f| (f, false));
         }
+        ui.menu_button("Live context", |ui| {
+            ui.strong("This session only");
+            for line in crate::scan::identity::session_context() {
+                ui.label(line);
+            }
+            ui.weak("Shown on demand. No key contents, input history or saved session data.");
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+        });
+        ui.menu_button("Monitor ID access", |ui| {
+            ui.set_max_width(360.);
+            ui.label("Run as administrator. Enable Registry and File and ID reads in Live Monitor before starting the program.");
+            ui.label(
+                "Use Changes > Identifier access or Process Activity > Identifiers. Turn on Network activity for timing correlations.",
+            );
+            ui.weak("Windows can omit cached values, direct device calls and reads made through another service.");
+        });
         let Some(data) = v.after.as_ref() else {
             return;
         };

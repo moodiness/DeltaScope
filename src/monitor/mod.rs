@@ -88,6 +88,7 @@ pub struct MonitorOptions {
     /// Follow the files read: those of the programs chosen with `set_read_programs`, and the
     /// sensitive files read by any program (administrators; see reads.rs).
     pub reads: bool,
+    pub id_alerts: crate::id_access::Alerts,
     /// Keep copies of new files (see vault.rs).
     pub vault: Option<crate::vault::VaultOptions>,
 }
@@ -105,6 +106,7 @@ impl Default for MonitorOptions {
             programs: true,
             network: true,
             reads: false,
+            id_alerts: Default::default(),
             vault: None,
         }
     }
@@ -360,6 +362,7 @@ impl Monitor {
         let activity = o.activity.clone().map(|mut c| {
             c.files = o.files;
             c.network = o.network;
+            c.identifiers = o.reads && o.registry;
             crate::activity::Feed::new(c)
         });
         if let Some(feed) = &activity {
@@ -372,6 +375,7 @@ impl Monitor {
                 changes: o.files || o.registry || o.system,
                 activity: activity.as_ref().map(|a| a.tap()),
                 identifier_reads: o.reads && o.registry,
+                id_alerts: o.id_alerts,
                 network: o.network,
                 procs: Some(traced_procs.clone()),
                 loads: Some(loads.clone()),
@@ -584,6 +588,16 @@ impl Monitor {
         }
         match &self.tracer {
             Some(t) => {
+                if self.options.reads && self.options.registry {
+                    parts.push(
+                        if t.wmi_enabled {
+                            "ID queries: registry, files, WMI"
+                        } else {
+                            "ID queries: registry, files (WMI unavailable)"
+                        }
+                        .into(),
+                    );
+                }
                 let (lost, buffers) = t.lost();
                 let mut p = format!("Programs: traced ({}", text::plural(t.event_count(), "kernel event"));
                 if lost > 0 || buffers > 0 {
@@ -1026,8 +1040,11 @@ pub(crate) fn actors_for(t: &etw::Tracer, c: &Change, since: u64) -> Vec<etw::Ac
                 if let Some((key,value)) = source.rsplit_once('\\') {
                     return t.key_actors(key,Some(value),since);
                 }
-            } else if let Some((file,_)) = source.split_once(" / ") {
-                if std::path::Path::new(file).is_absolute() { return t.file_actors(file,since); }
+            } else {
+                let file = source.split_once(" / ").map_or(source, |(path, _)| path);
+                if std::path::Path::new(file).is_absolute() {
+                    return t.file_actors(file, since);
+                }
             }
             Vec::new()
         }
