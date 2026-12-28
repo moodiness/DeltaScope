@@ -23,6 +23,7 @@ pub struct Pane {
     terminated: bool,
     net: bool,
     points: bool,
+    identifiers: bool,
     tree: Option<Id>,
     sort: Option<usize>,
     ascending: bool,
@@ -138,6 +139,15 @@ impl Pane {
             ui.checkbox(&mut self.config.regions, "Region metadata • VirtualQueryEx")
                 .on_hover_text("One staggered address-space walk per tick. Focus a process tree for faster refresh. No memory contents.");
             ui.label("Correlation thresholds");
+            ui.horizontal(|ui| {
+                ui.label("Outbound activity after an ID request");
+                ui.add(
+                    egui::DragValue::new(&mut self.config.id_window_ms)
+                        .speed(100.)
+                        .suffix(" ms")
+                        .range(1000..=30000),
+                );
+            });
             for (label, v) in [("Received", &mut self.config.transfer), ("Private growth", &mut self.config.growth)] {
                 ui.horizontal(|ui| {
                     ui.label(label);
@@ -159,6 +169,7 @@ impl Pane {
                     c.transfer = self.config.transfer;
                     c.growth = self.config.growth;
                     c.max_write_percent = self.config.max_write_percent;
+                    c.id_window_ms = self.config.id_window_ms;
                     c.focus.clone_from(&self.config.focus);
                 }
             }
@@ -202,6 +213,7 @@ impl Pane {
             self.terminated = false;
             self.net = false;
             self.points = false;
+            self.identifiers = false;
             self.tree = None;
         }
     }
@@ -238,6 +250,7 @@ impl Pane {
             ui.checkbox(&mut self.terminated, "Exited");
             ui.checkbox(&mut self.net, "Network");
             ui.checkbox(&mut self.points, "Points of interest");
+            ui.checkbox(&mut self.identifiers, "ID access");
             if let Some(id) = self.selected {
                 let verified = s.get(id).is_some_and(|p| !p.provisional);
                 if verified && ui.selectable_label(self.tree.is_some(), "Tree only").clicked() {
@@ -296,8 +309,22 @@ impl Pane {
         };
         ui.separator();
         ui.horizontal_wrapped(|ui| {
-            ui.add(egui::Label::new(egui::RichText::new(format!("{} • {}", p.name, p.id.pid)).strong()).truncate()).on_hover_text(&p.path);
-            for (i, t) in ["Overview", "Memory", "Network", "Traffic", "Disk", "Correlations", "Timeline", "Sources"].iter().enumerate() {
+            ui.add(egui::Label::new(egui::RichText::new(format!("{} • {}", p.name, p.id.pid)).strong()).truncate())
+                .on_hover_text(&p.path);
+            for (i, t) in [
+                "Overview",
+                "Memory",
+                "Network",
+                "Traffic",
+                "Disk",
+                "Correlations",
+                "Timeline",
+                "Sources",
+                "Identifiers",
+            ]
+            .iter()
+            .enumerate()
+            {
                 ui.selectable_value(&mut self.tab, i, *t);
             }
         });
@@ -341,6 +368,22 @@ impl Pane {
                 4 => disk(ui, &s, p, self.range),
                 5 => self.findings(ui, p),
                 6 => self.chart.show(ui, &s, p, r, &mut self.range),
+                8 => {
+                    let t = &p.totals;
+                    if !s.config.identifiers || !s.traced {
+                        ui.weak("ID tracing unavailable. Start a new session as administrator with Registry and File and ID reads enabled.");
+                    } else {
+                        ui.label(format!("{} observations • {} denied • {} retained", t.identifier_events, t.identifier_denied,
+                            p.events.iter().filter(|e| matches!(e.kind, Kind::Identifier(_))).count()));
+                        ui.weak("Confidence describes the source match. A file read or WMI request does not confirm the value used. Direct APIs and cached reads can be invisible.");
+                        if p.network_available(&s) {
+                            ui.weak(format!("Correlations show outbound activity within {} ms. Timing cannot establish which data was sent.", s.config.id_window_ms));
+                        } else {
+                            ui.weak("Network tracking unavailable for this session.");
+                        }
+                    }
+                    events(ui, p, self.range, |k| matches!(k, Kind::Identifier(_)));
+                }
                 _ => events(ui, p, self.range, |_| true),
             }
         });
@@ -374,6 +417,7 @@ impl Pane {
             .filter(|p| {
                 (!self.terminated || p.exit.is_some())
                     && (!self.points || !p.findings.is_empty())
+                    && (!self.identifiers || p.totals.identifier_events > 0)
                     && (!self.net || p.totals.connections + p.totals.received + p.totals.sent > 0)
                     && self.tree.is_none_or(|id| s.selected(p.id, &[id], &[], true))
                     && (needle.is_empty()

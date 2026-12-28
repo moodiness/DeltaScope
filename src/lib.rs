@@ -15,6 +15,7 @@ mod dircompare;
 mod etw;
 mod gui;
 mod history;
+mod id_access;
 mod identity;
 mod json;
 mod loads;

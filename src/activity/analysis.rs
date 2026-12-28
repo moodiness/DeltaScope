@@ -198,6 +198,10 @@ impl Process {
                     t.last_connection = t.last_connection.max(Some(e.utc));
                 }
             }
+            Identifier(a) => {
+                self.totals.identifier_events += 1;
+                self.totals.identifier_denied += u64::from(a.outcome == crate::id_access::Outcome::Denied);
+            }
             Read(_) => self.totals.read += e.bytes,
             Write(_) => self.totals.written += e.bytes,
             Create(_) => self.totals.created += 1,
@@ -222,7 +226,7 @@ impl Process {
                     old.count += 1;
                     return;
                 }
-                if matches!(old.kind, Create(_) | Delete(_)) {
+                if matches!(old.kind, Create(_) | Delete(_) | Identifier(_)) {
                     break;
                 }
             }
@@ -262,7 +266,15 @@ impl Process {
             }
         }
         while self.events.len() > cap {
-            self.events.pop_front();
+            // Reserve a small part of the existing budget for sparse ID observations.
+            // A burst of unrelated I/O must not erase the entire identifier history.
+            let remove = self
+                .events
+                .iter()
+                .take((cap / 5).min(32) + 1)
+                .position(|v| !matches!(v.kind, Identifier(_)))
+                .unwrap_or(0);
+            self.events.remove(remove);
             self.totals.removed_events += 1;
         }
     }
@@ -402,7 +414,69 @@ impl Process {
         }
         self.findings.push(f);
     }
+    /// Event time wins over delivery order. Keep the latest pair per window,
+    /// with the actual two source times even on a busy process.
+    fn identifier_network(&mut self, window: u64) {
+        use crate::id_access::{Outcome, Source};
+        const TITLE: &str = "Identifier request followed by outbound activity";
+        if self.provisional || self.totals.identifier_events == 0 || (self.totals.sent == 0 && self.totals.connections == 0) {
+            return;
+        }
+        let mut next = None;
+        for e in self.events.iter().rev() {
+            match &e.kind {
+                Kind::Net {
+                    tuple,
+                    connect,
+                    incoming: false,
+                } if *connect || e.sent > 0 => {
+                    next = Some((e.utc, e.ms, tuple, *connect));
+                }
+                Kind::Identifier(a)
+                    if matches!(a.outcome, Outcome::Success | Outcome::Requested)
+                        && !matches!(a.source, Source::Enumeration | Source::Multiple | Source::KeyOpen | Source::FileOpen) =>
+                {
+                    let Some((utc, ms, tuple, connect)) = next else { continue };
+                    if utc <= e.utc || utc - e.utc > window * 10000 {
+                        continue;
+                    }
+                    let (start, source) = (e.ms, e.utc);
+                    if self.findings.iter().rev().any(|f| {
+                        f.title == TITLE
+                            && f.window_ms == Some(window)
+                            && (f.utc > utc || (f.utc == utc && f.sources.first() == Some(&source)))
+                    }) {
+                        return;
+                    }
+                    let activity = if connect { "outbound connection" } else { "outbound transfer" };
+                    let why = format!(
+                        "{} • {}. {} ms later the same process had an {activity} to {} ({}). Timing alone cannot establish what was sent.",
+                        a.label,
+                        a.description(),
+                        (utc - source) / 10000,
+                        tuple.remote,
+                        tuple.protocol()
+                    );
+                    self.record(ms, utc, TITLE, &why, Some(window), None, "Low", self.period(start, ms));
+                    if let Some(f) = self
+                        .findings
+                        .iter_mut()
+                        .rev()
+                        .find(|f| f.title == TITLE && f.utc == utc && f.window_ms == Some(window))
+                    {
+                        f.sources = vec![source, utc];
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn analyze(&mut self, origin: u64, now: u64, c: &Config, files: bool, network: bool, peers: &HashMap<u32, Vec<(Id, Option<u64>)>>) {
+        if network && c.identifiers {
+            self.identifier_network(c.id_window_ms.clamp(1000, 30000));
+        }
         let end = self.exit.unwrap_or(origin + now * 10000);
         let ms = end.saturating_sub(origin) / 10000;
         if self.totals.received > 0
@@ -497,6 +571,12 @@ impl Process {
                 if c.network{t.connections.to_string()}else{"unavailable".into()},
                 if files{show(Some(t.written))}else{"incomplete".into()},
                 t.temporary,t.deleted,points.join(" • "),LIMIT);
+            if t.identifier_events > 0 {
+                self.summary.push_str(&format!(
+                    "\nIdentifier observations • {} total • {} denied",
+                    t.identifier_events, t.identifier_denied
+                ));
+            }
             if !self.destinations.is_empty() {
                 let mut top = self.destinations.iter().collect::<Vec<_>>();
                 let hosts = top.iter().map(|d| d.remote.ip()).collect::<std::collections::HashSet<_>>();

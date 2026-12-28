@@ -50,6 +50,7 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
+use crate::id_access::{Access, Alerts};
 use crate::loads::{LoadLog, ThreadFilter};
 use crate::netwatch::{NetWatch, Proto};
 use crate::reads::ReadLog;
@@ -59,6 +60,7 @@ use crate::win::{self, from_wide, wide};
 const PROCESS_PROVIDER: GUID = GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
 const FILE_PROVIDER: GUID = GUID::from_u128(0xedd08927_9cc4_4e65_b970_c2560fb5c289);
 const REGISTRY_PROVIDER: GUID = GUID::from_u128(0x70eb4f03_c1de_4f73_a051_33d13d5413bd);
+const WMI_PROVIDER: GUID = GUID::from_u128(0x1418ef04_b0b4_4623_bf7e_d74ab47bbdaa);
 /// Microsoft-Windows-Kernel-Network: TCP and UDP data sent and received, connections.
 const NETWORK_PROVIDER: GUID = GUID::from_u128(0x7dd42a49_5329_4832_8dfd_43d979153a88);
 /// Microsoft-Windows-DNS-Client: the names programs look up, and the addresses found.
@@ -97,12 +99,14 @@ const FILE_KEYWORDS: u64 = 0x10 | 0x200 | 0x400 | 0x800 | 0x1000;
 const FILE_NAME_KEYWORDS: u64 = 0x10;
 /// READ: files read (Read, event 15), the live monitor's option.
 const FILE_READ_KEYWORDS: u64 = 0x100;
+/// File open requests can identify objects whose FileKey predates tracing.
+const FILE_OPEN_KEYWORDS: u64 = 0x80;
 /// SetSecurityKey, SetValueKey, DeleteValueKey, CreateKey, OpenKey, DeleteKey. OpenKey gives the
 /// name of each key object: the other events often name a key only by its object, or relative to
 /// the key it was opened from, and leave the base name empty.
 const REGISTRY_KEYWORDS: u64 = 0x4 | 0x100 | 0x200 | 0x1000 | 0x2000 | 0x4000;
-/// QueryValueKey. This is a high-volume event, only requested with the reads option.
-const REGISTRY_READ: u64 = 0x400;
+/// QueryValueKey, EnumerateValueKey, QueryMultipleValueKey. Only requested with the reads option.
+const REGISTRY_READ: u64 = 0x400 | 0x10 | 0x20;
 /// Names of registry key objects remembered, per generation (two generations are kept).
 const MAX_KEY_NAMES: usize = 100_000;
 /// Value names written through keys opened before the trace started, remembered at most.
@@ -163,6 +167,7 @@ pub struct TraceOptions {
     pub changes: bool,
     /// Registry identifiers queried by programs, with Registry and Reads enabled.
     pub identifier_reads: bool,
+    pub id_alerts: Alerts,
     /// Follow the network activity of each program (see netwatch.rs).
     pub network: bool,
     /// The processes started (live monitor).
@@ -191,7 +196,13 @@ pub enum Notice {
     /// A sensitive file read by a program it does not belong to, the first time.
     Read { pid: u32, program: Arc<str>, path: Arc<str>, kind: crate::reads::Kind, time: u64 },
     /// One observed query, never the contents of the value.
-    Identifier { pid: u32, program: Arc<str>, label: &'static str, time: u64 },
+    Identifier {
+        pid: u32,
+        program: Arc<str>,
+        access: Access,
+        alert: bool,
+        time: u64,
+    },
     /// A new script that deserves a look.
     Script(crate::scripts::Script),
 }
@@ -474,6 +485,7 @@ pub struct Tracer {
     kernel: Option<Session>,
     /// Whether PowerShell's script block events and the antimalware scans could be followed
     script_sources: (bool, bool),
+    pub wmi_enabled: bool,
     /// Events Windows could not deliver (events, buffers), read at most once a second
     lost: Mutex<(Option<Instant>, u64, u64)>,
 }
@@ -650,6 +662,7 @@ impl Tracer {
             network: net.clone(),
             kernel: None,
             script_sources: (false, false),
+            wmi_enabled: false,
             lost: Mutex::new((None, 0, 0)),
         };
 
@@ -662,7 +675,11 @@ impl Tracer {
             user_sid,
             schemas: RefCell::new(HashMap::new()),
             key_names: RefCell::new(KeyNames::default()),
-            identifier_reads: RefCell::new(HashMap::new()),
+            id_files: RefCell::new(HashMap::new()),
+            identifiers: o.identifier_reads,
+            alerts: o.id_alerts,
+            machine: win::computer_name(),
+            last_alert: RefCell::new(HashMap::new()),
             dump: Dump::open(),
             own_pid: std::process::id(),
             net,
@@ -700,11 +717,18 @@ impl Tracer {
             if o.reads.is_some() || o.activity.as_ref().is_some_and(|a| a.files) {
                 file |= FILE_READ_KEYWORDS;
             }
+            if o.identifier_reads {
+                file |= FILE_OPEN_KEYWORDS;
+            }
             providers.push((FILE_PROVIDER, file, TRACE_LEVEL_INFORMATION));
         }
         if o.changes {
             let keywords = REGISTRY_KEYWORDS | if o.identifier_reads { REGISTRY_READ } else { 0 };
             providers.push((REGISTRY_PROVIDER, keywords, TRACE_LEVEL_INFORMATION));
+        }
+        if o.identifier_reads {
+            // Trace + operational, real-time only. Do not enable a persistent log.
+            providers.push((WMI_PROVIDER, 0xc000_0000_0000_0000, TRACE_LEVEL_INFORMATION));
         }
         if o.network {
             providers.extend([(NETWORK_PROVIDER, NETWORK_KEYWORDS, TRACE_LEVEL_INFORMATION), (DNS_PROVIDER, DNS_KEYWORDS, TRACE_LEVEL_INFORMATION)]);
@@ -717,7 +741,9 @@ impl Tracer {
             let err = unsafe {
                 EnableTraceEx2(CONTROLTRACE_HANDLE { Value: session.Value }, &guid, EVENT_CONTROL_CODE_ENABLE_PROVIDER, level, keywords, 0, 0, null())
             };
-            if guid_eq(&guid, &POWERSHELL_PROVIDER) {
+            if guid_eq(&guid, &WMI_PROVIDER) {
+                tracer.wmi_enabled = err == 0;
+            } else if guid_eq(&guid, &POWERSHELL_PROVIDER) {
                 tracer.script_sources.0 = err == 0;
             } else if guid_eq(&guid, &AMSI_PROVIDER) {
                 tracer.script_sources.1 = err == 0;
@@ -1230,8 +1256,13 @@ struct Consumer {
     /// Decoding schemas by (provider, event id, version).
     schemas: RefCell<HashMap<SchemaId, Option<Arc<Schema>>>>,
     key_names: RefCell<KeyNames>,
-    /// Rate limit repeated successful queries by process and label.
-    identifier_reads: RefCell<HashMap<(u32, &'static str), u64>>,
+    // FileObject -> opening PID, UTC, fixed identifier label. Never store file data.
+    id_files: RefCell<HashMap<u64, (u32, u64, Access)>>,
+    identifiers: bool,
+    alerts: Alerts,
+    machine: String,
+    // Throttle notifications only. Every observation goes to the bounded history.
+    last_alert: RefCell<HashMap<(u32, u64, crate::id_access::Outcome), u64>>,
     dump: Option<RefCell<Dump>>,
     own_pid: u32,
     net: Option<Arc<NetWatch>>,
@@ -1341,17 +1372,21 @@ impl Consumer {
             6
         } else if guid_eq(&h.ProviderId, &AMSI_PROVIDER) {
             7
+        } else if guid_eq(&h.ProviderId, &WMI_PROVIDER) && self.identifiers {
+            8
         } else {
             return;
         };
         let id = h.EventDescriptor.Id;
-        let wanted = (matches!((provider, id), (1, 10 | 11 | 15 | 16 | 26 | 27 | 30) | (2, 1 | 2 | 3 | 5 | 6 | 7 | 15) | (3, 1 | 2 | 3 | 5))
+        let wanted = (matches!((provider, id), (1, 10 | 11 | 15 | 16 | 26 | 27 | 30) | (2, 1 | 2 | 3 | 5 | 6 | 7 | 9 | 10 | 15) | (3, 1 | 2 | 3 | 5))
+            || (provider == 1 && self.identifiers && id == 12)
             || (provider == 4 && NETWORK_EVENTS.contains(&id))
             || (provider == 5 && DNS_EVENTS.contains(&id))
             || (provider == 6 && POWERSHELL_EVENTS.contains(&id))
-            || (provider == 7 && AMSI_EVENTS.contains(&id)))
+            || (provider == 7 && AMSI_EVENTS.contains(&id))
+            || (provider == 8 && matches!(id, 11 | 5858)))
             // DeltaScope opens every key when it takes a snapshot of the registry
-            && !(provider == 2 && matches!(id, 2 | 7) && h.ProcessId == self.own_pid)
+            && !(provider == 2 && matches!(id, 2 | 7 | 9 | 10) && h.ProcessId == self.own_pid)
             // Reads: not DeltaScope's own (its checks and copies), nor those of System (the cache)
             && !(provider == 1 && id == 15 && (h.ProcessId == self.own_pid || h.ProcessId <= SYSTEM_PID))
             // The threads a process starts in itself, by far the most: its first field is the
@@ -1384,6 +1419,7 @@ impl Consumer {
             5 => self.on_dns(id, &f, pid, time),
             6 => self.on_powershell(&f, pid, time),
             7 => self.on_amsi(&f, pid, time),
+            8 => self.on_wmi(&f, id, time),
             _ => {}
         }
     }
@@ -1465,15 +1501,45 @@ impl Consumer {
         self.notice(Notice::Thread { creator, creator_image, target, target_image, thread, start, time });
     }
 
+    fn on_id_file_open(&self, f: &Fields, pid: u32, time: u64) {
+        let Some(object) = f.num("FileObject").filter(|v| *v != 0) else { return };
+        // Always invalidate before reusing a file object, including non-candidates.
+        self.id_files.borrow_mut().remove(&object);
+        if pid <= SYSTEM_PID || pid == self.own_pid || pid == u32::MAX {
+            return;
+        }
+        let Some(mut access) = f.text_ref("FileName").and_then(Access::file) else { return };
+        let mut files = self.id_files.borrow_mut();
+        if files.len() >= 4096 {
+            files.clear();
+        }
+        files.insert(object, (pid, time, access.clone()));
+        drop(files);
+        access.source = crate::id_access::Source::FileOpen;
+        self.identifier(pid, time, access);
+    }
+
     /// A file read: kept when its program is one the user chose, or the file is sensitive.
     fn on_read(&self, f: &Fields, pid: u32, time: u64) {
         let Some(log) = &self.reads else { return };
-        let Some(key) = f.num("FileKey") else { return };
-        let (upper, path, kind) = {
-            let names = self.names.borrow();
-            let Some(n) = names.get(&key) else { return };
-            (n.upper.clone(), n.path.clone().unwrap_or_else(|| n.upper.clone()), n.kind)
-        };
+        let names = self.names.borrow();
+        let name = f.num("FileKey").and_then(|key| names.get(&key));
+        if self.identifiers {
+            let access = match name {
+                Some(n) => Access::file(&n.upper),
+                None => f.num("FileObject").and_then(|object| {
+                    let files = self.id_files.borrow();
+                    let (owner, opened, access) = files.get(&object)?;
+                    (*owner == pid && time.checked_sub(*opened)? <= 60 * 10_000_000).then(|| access.clone())
+                }),
+            };
+            if let Some(access) = access {
+                self.identifier(pid, time, access);
+            }
+        }
+        let Some(n) = name else { return };
+        let (upper, path, kind) = (n.upper.clone(), n.path.clone().unwrap_or_else(|| n.upper.clone()), n.kind);
+        drop(names);
         if kind.is_none() && !self.reads_kept(log, pid) {
             return;
         }
@@ -1615,7 +1681,19 @@ impl Consumer {
         if let Some(s) = self.schemas.borrow().get(&key) {
             return s.clone();
         }
-        let s = unsafe { event_info(rec) }.map(Arc::new);
+        let s = unsafe { event_info(rec) }.map(|mut schema| {
+            if provider == 2 && matches!(d.Id, 7 | 9 | 10) {
+                // Metadata is enough. Never decode the provider's optional value data.
+                if let Some(i) = schema
+                    .fields
+                    .iter()
+                    .position(|v| matches!(v.name.as_str(), "CapturedDataSize" | "CapturedData"))
+                {
+                    schema.fields.truncate(i);
+                }
+            }
+            Arc::new(schema)
+        });
         self.schemas.borrow_mut().insert(key, s.clone());
         s
     }
@@ -1637,6 +1715,9 @@ impl Consumer {
             a.send(pid, time, event, 0, 0);
         }
         self.images.borrow_mut().remove(&pid);
+        if self.identifiers {
+            self.id_files.borrow_mut().retain(|_, entry| entry.0 != pid);
+        }
         self.read_pids.borrow_mut().1.remove(&pid);
         if id == 1 {
             if let Some(log) = &self.loads {
@@ -1738,6 +1819,7 @@ impl Consumer {
                 }
                 return;
             }
+            12 if self.identifiers => return self.on_id_file_open(f, pid, time),
             15 => return self.on_read(f, pid, time),
             _ => {}
         }
@@ -1768,13 +1850,91 @@ impl Consumer {
         self.prune(&mut st, time);
     }
 
+    fn identifier(&self, pid: u32, time: u64, access: Access) {
+        if !self.identifiers || pid <= SYSTEM_PID || pid == u32::MAX || pid == self.own_pid {
+            return;
+        }
+        if let Some(tap) = &self.activity {
+            tap.send(pid, time, crate::activity::Kind::Identifier(access.clone()), 0, 0);
+        }
+        let alert = self.alerts.matches(access.outcome) && {
+            let started = self.shared.lock().by_pid.get(&pid).map_or(0, |p| p.started);
+            let mut last = self.last_alert.borrow_mut();
+            if last.len() >= 20_000 {
+                last.clear();
+            }
+            let key = (pid, started, access.outcome);
+            let notify = last.get(&key).is_none_or(|t| time.saturating_sub(*t) >= 60 * 10_000_000);
+            if notify {
+                last.insert(key, time);
+            }
+            notify
+        };
+        self.notice(Notice::Identifier {
+            pid,
+            program: self.cached_image(pid),
+            access,
+            alert,
+            time,
+        });
+    }
+
+    fn on_wmi(&self, f: &Fields, id: u16, time: u64) {
+        // The event header usually belongs to the WMI broker. A remote
+        // client's process number must never resolve to a local process.
+        let local = match f.num("IsLocal") {
+            Some(n) => n != 0,
+            None => {
+                !self.machine.is_empty()
+                    && f.text("ClientMachine")
+                        .is_some_and(|s| s.trim_start_matches('\\').eq_ignore_ascii_case(&self.machine))
+            }
+        };
+        if !local {
+            return;
+        }
+        let Some(pid) = f.num("ClientProcessId").and_then(|v| u32::try_from(v).ok()) else {
+            return;
+        };
+        if pid == self.own_pid {
+            return;
+        }
+        let error = if id == 5858 {
+            let Some(status) = f.num("ResultCode") else { return };
+            Some(status as u32)
+        } else {
+            None
+        };
+        if let Some(access) = f.text("Operation").and_then(|s| Access::wmi(&s, error)) {
+            if let Some(birth) = f.num("ClientProcessCreationTime").filter(|&t| t > 0) {
+                if self
+                    .shared
+                    .lock()
+                    .by_pid
+                    .get(&pid)
+                    .is_some_and(|p| p.started > birth && p.started - birth > 10_000_000)
+                {
+                    return;
+                }
+            }
+            self.identifier(pid, time, access);
+        }
+    }
+
     fn on_registry(&self, id: u16, f: &Fields, pid: u32, time: u64) {
-        if id == 7 && (f.num("Status") != Some(0) || pid <= SYSTEM_PID) {
+        let query = matches!(id, 7 | 9 | 10);
+        if query && (!self.identifiers || f.num("Status").is_none() || pid <= SYSTEM_PID) {
+            return;
+        }
+        // Only the first index. Skip the usual end-of-list result (STATUS_NO_MORE_ENTRIES).
+        if id == 9 && (f.num("Index") != Some(0) || f.num("Status") == Some(0x8000001a)) {
             return;
         }
         let e = RegEvent::read(id, f);
         let name = self.registry_event(&e, pid, time);
-        if id == 7 { return; }
+        if query {
+            return;
+        }
         if let Some(d) = &self.dump {
             let image = self.image(&self.shared.lock(), pid);
             d.borrow_mut().write(&e, pid, &image, time, name.as_deref());
@@ -1784,21 +1944,47 @@ impl Consumer {
     /// Remembers who created, wrote or deleted which key or value. Returns the full name of the
     /// key ("\REGISTRY\…"), when it is known.
     fn registry_event(&self, e: &RegEvent, pid: u32, time: u64) -> Option<String> {
+        if matches!(e.id, 7 | 9 | 10) {
+            // Handle queries before the writers' success gate. Never let an
+            // unresolved read reach the fallback for writes to unnamed keys.
+            if !self.identifiers {
+                return None;
+            }
+            let name = absolute_key(&e.key_name).or_else(|| {
+                if e.key_object == 0 {
+                    return None;
+                }
+                self.key_names.borrow_mut().get(e.key_object).map(|s| s.to_string())
+            });
+            let path = name.as_deref().and_then(|key| reg_path(key, &self.user_sid));
+            let access = if e.id == 7 {
+                Access::registry(path.as_deref(), &e.value_name, e.status as u32)
+            } else {
+                path.as_deref()
+                    .and_then(|path| Access::registry_list(path, e.status as u32, e.id == 10))
+            };
+            if let Some(a) = access {
+                self.identifier(pid, time, a);
+            }
+            return name;
+        }
         if e.status != 0 {
+            if self.identifiers && e.id == 2 && matches!(e.status, 5 | 0xc0000022) {
+                if let Some(a) = self
+                    .opened_name(e)
+                    .and_then(|name| reg_path(&name, &self.user_sid))
+                    .and_then(|path| Access::denied_key(&path, e.status as u32))
+                {
+                    self.identifier(pid, time, a);
+                }
+            }
             return None;
         }
         let name = match e.id {
             // OpenKey and CreateKey: the name of the key object, often relative to the key it was
             // opened from (whose object is known from an earlier event)
             1 | 2 => {
-                let name = absolute_key(&e.relative_name).or_else(|| {
-                    let base = match absolute_key(&e.base_name) {
-                        Some(b) => b,
-                        None if e.base_object != 0 => self.key_names.borrow_mut().get(e.base_object)?.to_string(),
-                        None => return None,
-                    };
-                    Some(join_key(&base, &e.relative_name))
-                });
+                let name = self.opened_name(e);
                 // Windows reuses the addresses of key objects at once: an object that cannot be
                 // named may have been another key's, whose name must not stay
                 if e.key_object != 0 {
@@ -1829,23 +2015,6 @@ impl Consumer {
                 }
             }
         };
-        if e.id == 7 {
-            // Queries must never reach writer attribution, including the fallback
-            // for a key opened before this trace began.
-            if pid != self.own_pid && self.notices.is_some() {
-                if let Some(label) = reg_path(&name, &self.user_sid)
-                    .and_then(|path| crate::scan::identity::registry_label(&path, &e.value_name))
-                {
-                    let mut seen = self.identifier_reads.borrow_mut();
-                    if seen.len() >= 20_000 { seen.clear(); }
-                    if seen.get(&(pid, label)).is_none_or(|t| time.saturating_sub(*t) >= 60 * 10_000_000) {
-                        seen.insert((pid, label), time);
-                        self.notice(Notice::Identifier {pid, program: self.cached_image(pid), label, time});
-                    }
-                }
-            }
-            return Some(name);
-        }
         let value = matches!(e.id, 5 | 6).then_some(e.value_name.as_str());
         if let Some(key) = reg_path(&name, &self.user_sid) {
             let id = key_id(&key, value);
@@ -1855,6 +2024,17 @@ impl Consumer {
             self.prune(&mut st, time);
         }
         Some(name)
+    }
+
+    fn opened_name(&self, e: &RegEvent) -> Option<String> {
+        absolute_key(&e.relative_name).or_else(|| {
+            let base = match absolute_key(&e.base_name) {
+                Some(b) => b,
+                None if e.base_object != 0 => self.key_names.borrow_mut().get(e.base_object)?.to_string(),
+                None => return None,
+            };
+            Some(join_key(&base, &e.relative_name))
+        })
     }
 
     fn unnamed(&self, e: &RegEvent, pid: u32, time: u64) {
@@ -2005,8 +2185,12 @@ impl<'a> Fields<'a> {
     }
 
     fn text(&self, name: &str) -> Option<String> {
+        self.text_ref(name).map(str::to_owned)
+    }
+
+    fn text_ref(&self, name: &str) -> Option<&str> {
         match self.values.get(self.index(name)?)? {
-            Value::Text(s) => Some(s.clone()),
+            Value::Text(s) => Some(s),
             _ => None,
         }
     }
@@ -2233,8 +2417,8 @@ mod tests {
     /// The fields the consumer reads exist in the schemas of this version of Windows.
     #[test]
     fn schemas_have_the_fields_we_read() {
-        let file = manifest(&FILE_PROVIDER, &[10, 11, 15, 16, 26, 27, 30]);
-        let reg = manifest(&REGISTRY_PROVIDER, &[1, 2, 3, 5, 6, 7, 15]);
+        let file = manifest(&FILE_PROVIDER, &[10, 11, 12, 15, 16, 26, 27, 30]);
+        let reg = manifest(&REGISTRY_PROVIDER, &[1, 2, 3, 5, 6, 7, 9, 10, 15]);
         let proc = manifest(&PROCESS_PROVIDER, &[1, 2, 3, 5]);
         for (name, list) in [("file", &file), ("registry", &reg), ("process", &proc)] {
             for e in list.iter() {
@@ -2243,7 +2427,8 @@ mod tests {
         }
         has(&file, 10, &["FileKey", "FileName"]);
         has(&file, 11, &["FileKey"]);
-        has(&file, 15, &["FileKey", "IOSize"]);
+        has(&file, 12, &["FileObject", "FileName"]);
+        has(&file, 15, &["FileObject", "FileKey", "IOSize"]);
         has(&file, 16, &["FileKey"]);
         has(&file, 26, &["FilePath"]);
         has(&file, 27, &["FilePath"]);
@@ -2254,14 +2439,17 @@ mod tests {
         has(&reg, 5, &["Status", "KeyObject", "KeyName", "ValueName"]);
         has(&reg, 6, &["Status", "KeyObject", "KeyName", "ValueName"]);
         has(&reg, 7, &["Status", "KeyObject", "KeyName", "ValueName"]);
+        has(&reg, 9, &["Status", "KeyObject", "KeyName", "Index"]);
+        has(&reg, 10, &["Status", "KeyObject", "KeyName"]);
         has(&reg, 15, &["Status", "KeyObject", "KeyName"]);
         // The keywords the session enables cover every event the consumer reads
         for (list, ids, keywords) in [
             (&file, &[10u16, 11, 16, 26, 27, 30][..], FILE_KEYWORDS),
             (&file, &[10, 11][..], FILE_NAME_KEYWORDS),
+            (&file, &[12][..], FILE_OPEN_KEYWORDS),
             (&file, &[15][..], FILE_READ_KEYWORDS),
             (&reg, &[1, 2, 3, 5, 6, 15][..], REGISTRY_KEYWORDS),
-            (&reg, &[7][..], REGISTRY_READ),
+            (&reg, &[7, 9, 10][..], REGISTRY_READ),
             (&proc, &[1, 2][..], PROCESS_KEYWORDS),
             (&proc, &[3][..], THREAD_KEYWORDS),
             (&proc, &[5][..], IMAGE_KEYWORDS),
@@ -2318,7 +2506,11 @@ mod tests {
             user_sid: "S-1-5-21-1-2-3-1001".into(),
             schemas: RefCell::new(HashMap::new()),
             key_names: RefCell::new(KeyNames::default()),
-            identifier_reads: RefCell::new(HashMap::new()),
+            id_files: RefCell::new(HashMap::new()),
+            identifiers: true,
+            alerts: Alerts::Off,
+            machine: "test-pc".into(),
+            last_alert: RefCell::new(HashMap::new()),
             dump: None,
             activity: None,
             own_pid: 0,
@@ -2343,8 +2535,13 @@ mod tests {
         let mut c = test_consumer();
         let (tx, rx) = crossbeam_channel::unbounded();
         c.notices = Some(tx);
-        let mut e = RegEvent { id: 7, key_name: r"\REGISTRY\MACHINE\SOFTWARE\Microsoft\Cryptography".into(),
-            value_name: "MACHINEGUID".into(), ..Default::default() };
+        c.alerts = Alerts::All;
+        let mut e = RegEvent {
+            id: 7,
+            key_name: r"\REGISTRY\MACHINE\SOFTWARE\Microsoft\Cryptography".into(),
+            value_name: "MACHINEGUID".into(),
+            ..Default::default()
+        };
         c.registry_event(&e, 22, 1);
         c.registry_event(&e, 22, 2);
         e.status = 5;
@@ -2352,10 +2549,75 @@ mod tests {
         e.status = 0;
         e.key_name.clear();
         c.registry_event(&e, 32, 4);
-        assert!(matches!(rx.try_recv(), Ok(Notice::Identifier { pid:22, label:"Machine GUID",.. })));
+        let k = RegEvent {
+            id: 2,
+            relative_name: r"\REGISTRY\MACHINE\SOFTWARE\Microsoft\Cryptography".into(),
+            status: 0xc0000022,
+            ..Default::default()
+        };
+        c.registry_event(&k, 33, 5);
+        use crate::id_access::{Outcome, Source};
+        for (expected, source, outcome, notify) in [
+            (22, Source::Registry, Outcome::Success, true),
+            (22, Source::Registry, Outcome::Success, false),
+            (31, Source::Registry, Outcome::Denied, true),
+            (32, Source::ValueName, Outcome::Success, true),
+            (33, Source::KeyOpen, Outcome::Denied, true),
+        ] {
+            let Notice::Identifier { pid, access, alert, .. } = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!((pid, access.source, access.outcome, alert), (expected, source, outcome, notify));
+            if pid == 22 {
+                assert_eq!(access.label, "Machine GUID");
+            }
+        }
         assert!(rx.is_empty());
         let st = c.shared.lock();
         assert!(st.keys.is_empty() && st.unnamed.is_empty());
+    }
+
+    #[test]
+    fn settings_file_read_without_cached_name_uses_only_recent_matching_opens() {
+        use crate::id_access::Source;
+        let mut c = test_consumer();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        c.notices = Some(tx);
+        c.reads = Some(crate::reads::ReadLog::new());
+        let schema = fields_schema(&[("FileObject", 16), ("FileName", 1)]);
+        let read = fields_schema(&[("FileObject", 16)]);
+        let object = 0x9000u64.to_le_bytes();
+        let mut bytes = object.to_vec();
+        bytes.extend(utf16z(r"\Device\HarddiskVolume1\User\.claude.json"));
+        c.on_file(12, &Fields::decode(&schema, &bytes, 8), 42, 100);
+        c.on_file(15, &Fields::decode(&read, &object, 8), 41, 101);
+        c.on_file(15, &Fields::decode(&read, &object, 8), 42, 99);
+        c.on_file(15, &Fields::decode(&read, &object, 8), 42, 102);
+        c.on_file(15, &Fields::decode(&read, &object, 8), 42, 900_000_000);
+        bytes.truncate(8);
+        bytes.extend(utf16z(r"\Device\HarddiskVolume1\User\note.txt"));
+        c.on_file(12, &Fields::decode(&schema, &bytes, 8), 42, 103);
+        c.on_file(15, &Fields::decode(&read, &object, 8), 42, 104);
+        for source in [Source::FileOpen, Source::File] {
+            assert!(matches!(rx.try_recv(), Ok(Notice::Identifier {pid:42, access, ..}) if access.source==source));
+        }
+        assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn wmi_uses_the_local_client_only() {
+        let mut c = test_consumer();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        c.notices = Some(tx);
+        let schema = fields_schema(&[("IsLocal", 13), ("ClientProcessId", 8), ("Operation", 1)]);
+        for local in [0u32, 1] {
+            let mut d = local.to_le_bytes().to_vec();
+            d.extend(55u32.to_le_bytes());
+            d.extend(utf16z("SELECT UUID FROM Win32_ComputerSystemProduct"));
+            c.on_wmi(&Fields::decode(&schema, &d, 8), 11, 900);
+        }
+        assert!(matches!(rx.try_recv(), Ok(Notice::Identifier {pid:55, access, ..}) if access.label=="SMBIOS UUID"));
+        assert!(rx.is_empty());
     }
 
     fn fields_schema(fields: &[(&str, u16)]) -> Schema {
@@ -2477,7 +2739,7 @@ mod tests {
                 Notice::Dll { pid, path, reason, .. } => format!("dll {} {} {}", pid, path, reason == crate::loads::SIDE_LOADING_REASON),
                 Notice::Thread { creator, target, start, .. } => format!("thread {} {} {:#x}", creator, target, start),
                 Notice::Read { pid, path, .. } => format!("read {} {}", pid, path),
-                Notice::Identifier { pid, label, .. } => format!("identifier {} {}", pid, label),
+                Notice::Identifier { pid, access, .. } => format!("identifier {} {}", pid, access.label),
                 Notice::Script(s) => format!("script {} {}", s.pid, s.text.as_deref().unwrap_or("")),
             })
             .collect();

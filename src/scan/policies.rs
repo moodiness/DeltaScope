@@ -832,7 +832,7 @@ fn load_templates() -> Templates {
 }
 
 /// The user's display languages, best first ("fr-FR", "en-US").
-fn ui_languages() -> Vec<String> {
+pub(super) fn ui_languages() -> Vec<String> {
     let (mut count, mut size) = (0u32, 0u32);
     if unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, null_mut(), &mut size) } == 0 || size == 0 {
         return Vec::new();

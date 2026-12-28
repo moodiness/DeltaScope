@@ -83,6 +83,12 @@ const CIM: &[Query] = &[
         ],
     },
     Query {
+        class: "Win32_SoundDevice",
+        scope: "Devices",
+        slots: &["DeviceID"],
+        fields: &[],
+    },
+    Query {
         class: "Win32_VideoController",
         scope: "Hardware",
         slots: &["DeviceID"],
@@ -153,6 +159,44 @@ const STORAGE: &[Query] = &[
     },
 ];
 
+// Optional extensions to the existing WMI projections. An older provider that
+// rejects a column must not take its original identifiers away with it.
+const EXTRA: &[(&str, &str, &str)] = &[
+    ("Win32_Processor", "Name", "CPU model"),
+    ("Win32_Processor", "Architecture", "CPU architecture code"),
+    ("Win32_Processor", "Manufacturer", "CPU manufacturer"),
+    ("Win32_Processor", "MaxClockSpeed", "CPU rated clock (MHz)"),
+    ("Win32_Processor", "NumberOfCores", "CPU cores"),
+    ("Win32_Processor", "NumberOfLogicalProcessors", "Logical processors"),
+    ("Win32_Processor", "Revision", "CPU revision"),
+    ("Win32_PhysicalMemory", "Capacity", "RAM module capacity (bytes)"),
+    ("Win32_PhysicalMemory", "ConfiguredClockSpeed", "RAM configured clock (MHz)"),
+    ("Win32_PhysicalMemory", "Manufacturer", "RAM manufacturer"),
+    ("Win32_ComputerSystem", "TotalPhysicalMemory", "Physical memory (bytes)"),
+    ("Win32_ComputerSystem", "Model", "Computer model"),
+    ("Win32_ComputerSystem", "Manufacturer", "Computer manufacturer"),
+    ("Win32_ComputerSystem", "PartOfDomain", "Joined to domain"),
+    ("Win32_ComputerSystem", "NumberOfProcessors", "Physical processors"),
+    ("Win32_ComputerSystem", "HypervisorPresent", "Hypervisor present"),
+    ("Win32_SoundDevice", "Name", "Audio device model"),
+    ("Win32_SoundDevice", "Manufacturer", "Audio device manufacturer"),
+    ("Win32_VideoController", "Name", "GPU model"),
+    ("Win32_VideoController", "AdapterCompatibility", "GPU vendor"),
+    ("Win32_VideoController", "DriverVersion", "GPU driver version"),
+    ("Win32_BaseBoard", "Manufacturer", "Motherboard manufacturer"),
+    ("Win32_BIOS", "Manufacturer", "BIOS vendor"),
+    ("Win32_BIOS", "Name", "BIOS name"),
+    ("Win32_BIOS", "ReleaseDate", "BIOS release date"),
+    ("Win32_BIOS", "SMBIOSBIOSVersion", "BIOS version"),
+    ("Win32_DiskDrive", "Model", "Disk model"),
+    ("Win32_DiskDrive", "FirmwareRevision", "Disk firmware revision"),
+    ("Win32_DiskDrive", "Size", "Disk capacity (bytes)"),
+];
+
+pub(super) fn new_field(label: &str) -> bool {
+    label.eq_ignore_ascii_case("Monitor model") || EXTRA.iter().any(|entry| entry.2.eq_ignore_ascii_case(label))
+}
+
 pub(super) fn clean(value: &str) -> Option<&str> {
     let v = value.trim();
     let lower = v.to_ascii_lowercase();
@@ -188,8 +232,15 @@ fn wmi(out: &mut Vec<SysItem>, p: &ScanProgress, ns: &str, queries: &[Query]) {
             }
             let mut props = q.slots.to_vec();
             props.extend(q.fields.iter().map(|f| f.0));
+            let extra = EXTRA.iter().filter(|e| e.0 == q.class);
             let Some(rows) = connection.as_ref().and_then(|c| {
                 let columns = props.join(",");
+                props.extend(extra.clone().map(|e| e.1));
+                if props.len() > q.slots.len() + q.fields.len() {
+                    if let Ok(rows) = traces::wmi_objects(c, &format!("SELECT {} FROM {}", props.join(","), q.class)) {
+                        return Some(rows);
+                    }
+                }
                 // Older storage providers lack AdapterSerialNumber. Their standard disk
                 // identifiers must remain available when the extra projection fails.
                 if q.class == "MSFT_Disk" {
@@ -231,6 +282,19 @@ fn wmi(out: &mut Vec<SysItem>, p: &ScanProgress, ns: &str, queries: &[Query]) {
                         ));
                     }
                 }
+                for &(_, prop, label) in extra.clone() {
+                    let value = read(prop);
+                    let value = if value.trim().is_empty() { UNREADABLE } else { value.trim() };
+                    out.push(item(
+                        q.scope,
+                        label,
+                        &context,
+                        value,
+                        &format!("{}.{prop}", q.class),
+                        "Can change with hardware, updates or settings.",
+                        "A configuration detail. Similar machines can share this value.",
+                    ));
+                }
                 for &(prop, label, retention, why) in q.fields {
                     let v = read(prop);
                     let Some(v) = clean(&v) else {
@@ -258,7 +322,10 @@ fn wmi(out: &mut Vec<SysItem>, p: &ScanProgress, ns: &str, queries: &[Query]) {
 fn monitors(out: &mut Vec<SysItem>) {
     system::with_com(|| unsafe {
         let Some(rows) = system::wmi_connect(r"ROOT\wmi").ok().and_then(|c| {
-            traces::wmi_objects(&c, "SELECT InstanceName, SerialNumberID, ProductCodeID, ManufacturerName FROM WmiMonitorID").ok()
+            let fields = "InstanceName, SerialNumberID, ProductCodeID, ManufacturerName";
+            traces::wmi_objects(&c, &format!("SELECT {fields}, UserFriendlyName FROM WmiMonitorID"))
+                .or_else(|_| traces::wmi_objects(&c, &format!("SELECT {fields} FROM WmiMonitorID")))
+                .ok()
         }) else {
             out.push(failed("Hardware", "WmiMonitorID"));
             return;
@@ -267,8 +334,17 @@ fn monitors(out: &mut Vec<SysItem>) {
             let Some(name) = system::wmi_str(&row, "InstanceName") else { continue };
             for (field, label, why) in [
                 ("SerialNumberID", "Monitor serial number", "Serial from the monitor's EDID."),
-                ("ProductCodeID", "Monitor product code", "Display product model from EDID. Can be shared."),
-                ("ManufacturerName", super::MONITOR_VENDOR, "Manufacturer code from EDID. Many displays share the same code."),
+                (
+                    "ProductCodeID",
+                    "Monitor product code",
+                    "Display product model from EDID. Can be shared.",
+                ),
+                ("UserFriendlyName", "Monitor model", "Friendly model name from the monitor EDID."),
+                (
+                    "ManufacturerName",
+                    super::MONITOR_VENDOR,
+                    "Manufacturer code from EDID. Many displays share the same code.",
+                ),
             ] {
                 let Some(v) = system::wmi_text(&row, field) else {
                     continue;

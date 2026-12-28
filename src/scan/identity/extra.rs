@@ -35,8 +35,7 @@ fn bluetooth(out: &mut Vec<SysItem>) {
         let mut index = 0;
         loop {
             index += 1;
-            let mut info = BLUETOOTH_RADIO_INFO::default();
-            info.dwSize = size_of::<BLUETOOTH_RADIO_INFO>() as u32;
+            let mut info = BLUETOOTH_RADIO_INFO { dwSize: size_of::<BLUETOOTH_RADIO_INFO>() as u32, ..Default::default() };
             let rc = BluetoothGetRadioInfo(radio, &mut info);
             CloseHandle(radio);
             let bytes = info.address.Anonymous.rgBytes;
@@ -304,10 +303,8 @@ mod tests {
     use windows_sys::Win32::Networking::WinSock::{NlnsIncomplete, NlnsStale};
 
     fn entry() -> MIB_IPNET_ROW2 {
-        let mut row = MIB_IPNET_ROW2::default();
-        row.InterfaceIndex = 3;
-        let mut addr = SOCKADDR_IN::default();
-        addr.sin_family = AF_INET;
+        let mut row = MIB_IPNET_ROW2 { InterfaceIndex: 3, ..Default::default() };
+        let mut addr = SOCKADDR_IN { sin_family: AF_INET, ..Default::default() };
         addr.sin_addr.S_un.S_addr = u32::from_ne_bytes([192, 0, 2, 1]);
         row.Address.Ipv4 = addr;
         row.PhysicalAddress[..6].copy_from_slice(&[0x02, 0, 0x11, 0x23, 0xab, 0xff]);

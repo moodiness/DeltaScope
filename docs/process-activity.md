@@ -16,6 +16,32 @@ The CLI supports the same counters and optional inventory. It never starts raw c
 .\DeltaScope-cli.exe monitor --duration 30 --activity watch.json --program example.exe --by-program changes.html --regions --no-copies
 ```
 
+## Reading identifier events
+
+Start as administrator with **Registry** and **File and ID reads** enabled. Leave **ID alerts** on **Log only** for a quiet recording, or choose **Access denied** or **All observations**. The alert banner follows the program filter. Repeated alerts for a given process instance and outcome are limited to one per minute. The source log can contain repeated queries. Some libraries request values during program startup.
+
+1. In **Changes**, select **Identifier access** to inspect the program, PID, result and match confidence. The status line indicates if WMI tracing is unavailable.
+2. In **Process Activity**, use **ID access** to find processes with recorded events, including exited ones. Select an instance and open **Identifiers**. The totals cover the recording. Only recent observations fit the bounded history. A selection in **Timeline** filters the detail list.
+3. Enable **Network activity** to check for subsequent outbound connections and transfers. In the Process activity menu set a window from 1 to 30 seconds. The default is 5 seconds. **Correlations** shows the latest matching pair per window with its two source timestamps. A local connection also counts. The correlation has low confidence and never establishes the contents or purpose of a transfer.
+
+| What the event identifies | What it establishes |
+|---|---|
+| Recognized registry key and value | The query returned the displayed status. A successful query may only have checked the value size. |
+| Value name only | A similarly named value could belong to a different key. Keys opened before tracing can remain unresolved. |
+| Key open, enumeration or multiple-value request | A key was involved. Individual fields are unknown. These events do not trigger network correlations. |
+| Local WMI client | A request for a recognized class or property, or an observed failure. An observed request alone has an unknown result. |
+| Settings file open | The program tried to open a matching filename. This can be a metadata check or an attempt to write. An open alone never triggers a network correlation. |
+| Settings file read | A request to read a matching file. The result and the exact field remain unknown. |
+
+Cached values, direct device APIs, firmware and TPM calls, remote WMI clients, protected processes and delegated operations can leave gaps. An empty history cannot establish that an application collected nothing. The identifier events omit the underlying values. Other enabled traces can still record private program names, file paths, commands or destinations. Keep sessions private.
+
+The **Global Device ID (GDID)** registry observation refers to a query for IdentityCRL's LID. The inventory derives a candidate from that value. Windows reporting the query does not validate any Microsoft service identifier.
+
+```powershell
+DeltaScope-cli identity now --summary --session-context
+DeltaScope-cli monitor --reads --program example.exe --id-alerts denied --activity watch.dsact --id-window-ms 5000 --log events.csv --duration 60
+```
+
 ## Reading the evidence
 
 - Identity uses PID and creation FILETIME, with parent PID, image path and observed exit. A provisional identity indicates missing creation evidence. A program that starts and exits between samples can have events and no memory readings. A polling-only watch can miss it entirely.

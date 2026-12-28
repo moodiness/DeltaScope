@@ -142,11 +142,95 @@ fn executable_changes_and_peer_are_descriptive() {
     assert!(s.processes[0].findings.iter().any(|f| f.title.contains("Cross-process")));
     assert!(s.processes[0].events.iter().any(|e| matches!(e.kind, Kind::Region { after: None, .. })));
 }
+fn id_query(ms: u64, status: u32) -> Event {
+    let a = crate::id_access::Access::registry(Some(r"HKLM\SOFTWARE\Microsoft\Cryptography"), "MachineGuid", status).unwrap();
+    event(ms, Kind::Identifier(a), 0)
+}
+fn outbound(ms: u64) -> Event {
+    let Kind::Net { tuple, .. } = rx() else { unreachable!() };
+    Event {
+        sent: 9,
+        ..event(
+            ms,
+            Kind::Net {
+                tuple,
+                connect: false,
+                incoming: false,
+            },
+            0,
+        )
+    }
+}
+
+#[test]
+fn identifier_timing_follows_instance_and_event_time() {
+    let mut s = session();
+    s.config.identifiers = true;
+    s.ingest(42, outbound(101));
+    s.ingest(42, event(103, rx(), 10));
+    s.ingest(42, id_query(102, 0));
+    s.ingest(42, event(105, Kind::Exit, 0));
+    s.ingest(
+        42,
+        event(
+            200,
+            Kind::Start {
+                created: 2_000_000,
+                parent: 0,
+                path: "other.exe".into(),
+            },
+            0,
+        ),
+    );
+    s.ingest(42, outbound(210));
+    s.analyze();
+    assert!(s.processes.iter().all(|p| p.findings.is_empty()));
+    s.ingest(42, outbound(104));
+    s.analyze();
+    let p = &s.processes[0];
+    assert_eq!(p.totals.identifier_events, 1);
+    let f = &p.findings[0];
+    assert_eq!(f.sources, [1_020_000, 1_040_000]);
+    assert_eq!(f.confidence, "Low");
+    assert_eq!(f.period.sent, 9);
+    assert!(f.explanation.contains("Machine GUID") && f.explanation.contains("127.0.0.1"));
+    assert!(p.summary.contains("Identifier observations"));
+    assert!(s.processes[1].findings.is_empty());
+    s.ingest(42, event(300, rx(), 1));
+    s.analyze();
+    assert_eq!(s.processes[0].findings.len(), 1);
+}
+#[test]
+fn no_identifier_inference_for_denied_missing_late_or_unverified_access() {
+    for (status, when, provisional) in [(5, 800, false), (2, 800, false), (0, 1201, false), (0, 800, true), (0, 200, false)] {
+        let mut s = session();
+        s.config.identifiers = true;
+        s.config.id_window_ms = 1000;
+        s.processes[0].provisional = provisional;
+        s.ingest(42, id_query(200, status));
+        s.ingest(42, outbound(when));
+        s.analyze();
+        assert_eq!(s.processes[0].totals.identifier_denied, u64::from(status == 5));
+        assert!(s.processes[0].findings.is_empty());
+    }
+    let mut p = Process::default();
+    p.event(id_query(100, 5), 32);
+    for n in 101..=400 {
+        p.event(event(n, Kind::Module("test".into()), 0), 32);
+    }
+    assert_eq!(p.events.len(), 32);
+    assert_eq!(p.totals.removed_events, 269);
+    assert!(matches!(p.events[0].kind, Kind::Identifier(_)));
+}
+
 #[test]
 fn archive_reports_and_legacy_defaults() {
     let mut s = session();
     s.processes[0].path = "</script><script>1</script>".into();
     s.processes[0].sample(sample(100, 4096), 100);
+    s.config.identifiers = true;
+    s.ingest(42, id_query(200, 0));
+    s.ingest(42, outbound(500));
     s.ingest(42, event(800, rx(), 16 * MIB));
     s.analyze();
     let prefix = std::env::temp_dir().join(format!("activity-{}", win::filetime_now()));
@@ -155,10 +239,14 @@ fn archive_reports_and_legacy_defaults() {
         export::write(&p, &s).unwrap();
         if ext == "dsact" {
             let copy = export::read(&p).unwrap();
+            assert!(copy.config.identifiers);
+            assert_eq!(copy.processes[0].totals.identifier_events, 1);
+            assert!(copy.processes[0].findings.iter().any(|f| f.sources == [2_000_000, 5_000_000]));
             assert_eq!(copy.get(s.processes[0].id).unwrap().samples[0].mem.as_ref().unwrap().private, 4096);
         } else {
             let data = std::fs::read_to_string(&p).unwrap();
             assert!(data.contains("16777216"));
+            assert!(data.contains("Machine GUID") && data.contains("Identifier request followed"));
             if ext == "html" {
                 assert!(!data.contains("</script><script>1"));
             }
@@ -167,6 +255,8 @@ fn archive_reports_and_legacy_defaults() {
     }
     let legacy: Session = serde_json::from_str(r#"{"version":1,"processes":[{"parent":42}]}"#).unwrap();
     assert!(legacy.traffic.is_none());
+    assert!(!legacy.config.identifiers);
+    assert_eq!(legacy.config.id_window_ms, 5000);
     assert_eq!(legacy.processes[0].parent, 42);
 }
 

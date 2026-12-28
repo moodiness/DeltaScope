@@ -128,13 +128,29 @@ pub(crate) fn event(n: Notice, loads: Option<&LoadLog>) -> LiveEvent {
             c.info.insert(0, (PROGRAM.to_string(), by));
             LiveEvent::from_change(c, time)
         }
-        Notice::Identifier { pid, program: image, label, time } => {
+        Notice::Identifier {
+            pid,
+            program: image,
+            access,
+            alert,
+            time,
+        } => {
             let by = program(pid, &image, time);
-            let mut it = SysItem::new("idaccess", label);
-            it.set("Read by", by.as_str());
-            it.set("Source", "Windows registry query (ETW)");
+            let mut it = SysItem::new("idaccess", access.label.as_str());
+            it.set("Requested by", by.as_str());
+            it.set("Source", access.source.text());
+            it.set("Result", access.outcome.text());
+            it.set("Identification confidence", access.confidence());
             let mut c = compare::sys_change(&it, ChangeKind::Added);
-            c.summary = format!("{} queried this registry value", etw::file_name(&image));
+            c.summary = format!(
+                "{} · {} · {} confidence",
+                etw::file_name(&image),
+                access.description(),
+                access.confidence()
+            );
+            if alert {
+                c.add_reason("Identifier access alert");
+            }
             c.info.insert(0, (PROGRAM.to_string(), by));
             LiveEvent::from_change(c, time)
         }

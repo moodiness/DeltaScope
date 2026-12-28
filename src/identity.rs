@@ -308,6 +308,7 @@ impl Row {
     }
     pub fn matches(&self, search: &str, reveal: bool) -> bool {
         search.is_empty()
+            || scan::matches_alias(self.get("Identifier"), search)
             || (self.get("Identifier") == scan::GDID
                 && matches!(search, "globaldeviceid" | "global device identifier" | "lid" | "device puid"))
             || [self.get("Scope"), self.get("Identifier"), self.get("Evidence"), self.state.label()]
@@ -521,6 +522,37 @@ mod tests {
         let fresh = inventory(vec![current]);
         assert_eq!(rows(Some(&fresh), &updated).iter().filter(|r| r.state == State::Added).count(), 1);
         assert_eq!(compare::diff_system(&updated.items, &fresh.items).len(), 1);
+    }
+
+    #[test]
+    fn installation_fields_are_masked_and_do_not_create_false_upgrades() {
+        let path = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+        let value = RegValue::from_data("InstallDate".into(), win::REG_DWORD, &1704067200u32.to_le_bytes());
+        let key = RegKeyRecord {
+            path: path.into(),
+            values: vec![value],
+            ..Default::default()
+        };
+        let mut marker = test_item("Device name", "Example");
+        marker.set("Inventory revision", "4");
+        let old = inventory(vec![marker.clone()]);
+        marker.set("Inventory revision", "5");
+        let mut new = inventory(vec![marker]);
+        scan::identity::legacy_registry(&mut new.items, [key].into_iter(), &ScanProgress::new()).unwrap();
+        let list = rows(Some(&old), &new);
+        let date = list.iter().find(|row| row.matches("installdate", false)).unwrap();
+        assert_eq!(date.state, State::Unrecorded);
+        assert_eq!(date.visible(false, false), HIDDEN);
+        assert!(date.visible(false, true).starts_with("2024-01-01"));
+        assert!(!date.matches("1704067200", false));
+        assert!(compare::diff_system(&old.items, &new.items).is_empty());
+        assert_eq!(
+            scan::identity::registry_label(path, "installdate"),
+            Some("Windows installation date")
+        );
+        assert!(scan::identity::matches_alias("Boot ID", "bootid"));
+        assert_eq!(scan::identity::introduced("Claude Desktop installation ID"), Some(5));
+        assert_eq!(scan::identity::introduced("TPM SRK public key"), Some(5));
     }
 
     #[test]

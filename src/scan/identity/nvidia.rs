@@ -47,7 +47,7 @@ unsafe fn read(lib: &Library, out: &mut Vec<SysItem>) -> Option<()> {
     macro_rules! function {
         ($name:literal, $($arg:ty),*) => {{
             let address = GetProcAddress(lib.0, concat!($name, "\0").as_ptr())?;
-            std::mem::transmute::<_, unsafe extern "C" fn($($arg),*) -> i32>(address)
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "C" fn($($arg),*) -> i32>(address)
         }};
     }
     let init = function!("nvmlInit_v2",);

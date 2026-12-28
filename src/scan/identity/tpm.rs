@@ -1,4 +1,4 @@
-//! Public endorsement information only. Use Windows' own EK hash and certificate
+//! Public EK and SRK information only. Use Windows' own EK hash and certificate
 //! selection, never a hash of a different TPM key or of the certificate itself.
 use super::{item, ScanProgress, SysItem, EK_HASH, EK_ISSUER, EK_SERIAL, EK_SOURCE, EK_THUMBPRINT, MISSING, PART, UNREADABLE};
 use std::io::Read;
@@ -6,6 +6,10 @@ use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::TBS_E_TPM_NOT_FOUND;
+use windows_sys::Win32::Security::Cryptography::{
+    NCryptFreeObject, NCryptGetProperty, NCryptOpenStorageProvider, MS_PLATFORM_CRYPTO_PROVIDER, NCRYPT_PCP_EKPUB_PROPERTY,
+    NCRYPT_PCP_SRKPUB_PROPERTY, NCRYPT_PROV_HANDLE, NCRYPT_SILENT_FLAG,
+};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::System::TpmBaseServices::{Tbsi_GetDeviceInfo, TPM_DEVICE_INFO};
@@ -129,17 +133,115 @@ fn records(out: &mut Vec<SysItem>, status: u32, response: Option<&str>) {
     }
 }
 
+pub(super) const PUBLIC_LABELS: &[&str] = &[
+    "TPM EK public key",
+    "TPM SRK public key",
+    "TPM SRK public blob SHA-256",
+    "TPM version",
+];
+
+struct Platform(NCRYPT_PROV_HANDLE);
+
+impl Drop for Platform {
+    fn drop(&mut self) {
+        unsafe {
+            NCryptFreeObject(self.0);
+        }
+    }
+}
+
+impl Platform {
+    fn open() -> Option<Self> {
+        let mut h = 0;
+        (unsafe { NCryptOpenStorageProvider(&mut h, MS_PLATFORM_CRYPTO_PROVIDER, 0) } == 0).then(|| Self(h))
+    }
+
+    // Two fixed, public provider properties only. Never open a user key, create
+    // a key, provision a TPM or ask the hardware to sign anything.
+    fn public(&self, srk: bool) -> Option<Vec<u8>> {
+        let property = if srk {
+            NCRYPT_PCP_SRKPUB_PROPERTY
+        } else {
+            NCRYPT_PCP_EKPUB_PROPERTY
+        };
+        let mut n = 0;
+        let rc = unsafe { NCryptGetProperty(self.0, property, std::ptr::null_mut(), 0, &mut n, NCRYPT_SILENT_FLAG) };
+        if rc != 0 || !(16..=8192).contains(&n) {
+            return None;
+        }
+        let mut bytes = vec![0; n as usize];
+        let rc = unsafe { NCryptGetProperty(self.0, property, bytes.as_mut_ptr(), n, &mut n, NCRYPT_SILENT_FLAG) };
+        (rc == 0 && n as usize == bytes.len() && bytes.iter().any(|b| *b != 0)).then_some(bytes)
+    }
+}
+
+fn public_records(out: &mut Vec<SysItem>, rc: u32, version: u32, ek: Option<&[u8]>, srk: Option<&[u8]>) {
+    use crate::programs::hex;
+    use sha2::{Digest, Sha256};
+    let fallback = if rc == TBS_E_TPM_NOT_FOUND as u32 { MISSING } else { UNREADABLE };
+    let v = match (rc, version) {
+        (0, 1) => "1.2",
+        (0, 2) => "2.0",
+        _ => fallback,
+    };
+    let why = "Public binary blob from the Windows Platform Crypto Provider, shown as hex. No private material or attestation.";
+    for (label, value, source, purpose) in [
+        (PUBLIC_LABELS[0], ek.map(hex), "NCryptGetProperty / PCP_EKPUB", why),
+        (PUBLIC_LABELS[1], srk.map(hex), "NCryptGetProperty / PCP_SRKPUB", why),
+        (
+            PUBLIC_LABELS[2],
+            srk.map(|s| hex(&Sha256::digest(s))),
+            "SHA-256 / PCP_SRKPUB",
+            "Fingerprint of the exact public storage root blob.",
+        ),
+        (
+            PUBLIC_LABELS[3],
+            Some(v.into()),
+            "Tbsi_GetDeviceInfo",
+            "TPM version reported by Windows.",
+        ),
+    ] {
+        out.push(item(
+            "Hardware",
+            label,
+            "",
+            value.as_deref().unwrap_or(fallback),
+            source,
+            PART,
+            purpose,
+        ));
+    }
+}
+
 pub(super) fn collect(out: &mut Vec<SysItem>, p: &ScanProgress) {
     let mut device = TPM_DEVICE_INFO::default();
     let rc = unsafe { Tbsi_GetDeviceInfo(size_of::<TPM_DEVICE_INFO>() as u32, std::ptr::from_mut(&mut device).cast()) };
     // On machines without a TPM, do not start PowerShell on each scan.
     let response = if rc == 0 { query(QUERY, p) } else { None };
     records(out, rc, response.as_deref());
+    let provider = (rc == 0 && !p.cancelled()).then(Platform::open).flatten();
+    let ek = provider.as_ref().and_then(|k| k.public(false));
+    let srk = provider.as_ref().and_then(|k| k.public(true));
+    public_records(out, rc, device.tpmVersion, ek.as_deref(), srk.as_deref());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_tpm_blobs_are_distinct_and_optional() {
+        let mut out = vec![];
+        public_records(&mut out, 0, 2, None, Some(&[1, 2, 3]));
+        assert!(crate::identity::unavailable(&out[0]));
+        assert_eq!(out[1].get("Value"), Some("010203"));
+        assert_eq!(out[2].get("Value").unwrap().len(), 64);
+        assert_eq!(out[3].get("Value"), Some("2.0"));
+        assert!(out.iter().all(|i| i.get("Introduced") == Some("5")));
+        out.clear();
+        public_records(&mut out, TBS_E_TPM_NOT_FOUND as u32, 0, None, None);
+        assert!(out.iter().all(|i| i.get("Value") == Some(MISSING)));
+    }
 
     #[test]
     fn no_chip_no_certificate_and_denied_access_are_distinct() {
